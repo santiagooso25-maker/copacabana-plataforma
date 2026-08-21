@@ -1,0 +1,6066 @@
+import React, { useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import * as pdfjsLib from "pdfjs-dist";
+import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import {
+  addPageToContext,
+  clearExamByPdf,
+  deleteContext,
+  deleteQuestion,
+  getContextsByPdf,
+  getQuestionsByPdf,
+  saveContext,
+  saveQuestion,
+  updateContextTitle,
+  updateQuestionContext,
+  updateQuestionCorrectAnswer,
+  updateQuestionNumber
+} from "./db";
+import "./styles.css";
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
+
+
+function normalizePdfText(value = "") {
+  return String(value)
+    .replace(/\u00A0/g, " ")
+    .replace(/[º°]/g, "°")
+    .replace(/[‐‑‒–—]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function groupTextItemsIntoLines(items) {
+  if (!items.length) return [];
+
+  const heights = items
+    .map((item) => item.height)
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b);
+
+  const medianHeight = heights.length
+    ? heights[Math.floor(heights.length / 2)]
+    : 10;
+
+  const rowTolerance = Math.max(5, Math.min(9, medianHeight * 0.68));
+
+  const sorted = [...items].sort((a, b) => {
+    const dy = a.top - b.top;
+    if (Math.abs(dy) > rowTolerance) return dy;
+    return a.x - b.x;
+  });
+
+  const rows = [];
+
+  for (const item of sorted) {
+    if (!item.text) continue;
+
+    let bestRow = null;
+    let bestDistance = Infinity;
+
+    for (const row of rows) {
+      const distance = Math.abs(row.referenceTop - item.top);
+      if (distance <= rowTolerance && distance < bestDistance) {
+        bestRow = row;
+        bestDistance = distance;
+      }
+    }
+
+    if (!bestRow) {
+      bestRow = { referenceTop: item.top, items: [] };
+      rows.push(bestRow);
+    }
+
+    bestRow.items.push(item);
+    bestRow.referenceTop =
+      bestRow.items.reduce((sum, current) => sum + current.top, 0) /
+      bestRow.items.length;
+  }
+
+  const segments = [];
+
+  for (const row of rows) {
+    const ordered = [...row.items].sort((a, b) => a.x - b.x);
+    let current = [];
+    let currentRight = null;
+
+    for (const item of ordered) {
+      const gap = currentRight === null ? 0 : item.x - currentRight;
+      const splitThreshold = Math.max(40, medianHeight * 4.2, item.height * 3.8);
+
+      if (current.length && gap > splitThreshold) {
+        segments.push(current);
+        current = [];
+      }
+
+      current.push(item);
+      currentRight = Math.max(currentRight ?? item.x, item.x + item.width);
+    }
+
+    if (current.length) segments.push(current);
+  }
+
+  return segments
+    .map((segment) => {
+      const ordered = [...segment].sort((a, b) => a.x - b.x);
+      const x = Math.min(...ordered.map((item) => item.x));
+      const top = Math.min(...ordered.map((item) => item.top));
+      const right = Math.max(...ordered.map((item) => item.x + item.width));
+      const bottom = Math.max(...ordered.map((item) => item.top + item.height));
+      const text = normalizePdfText(ordered.map((item) => item.text).join(" "));
+
+      return {
+        text,
+        x,
+        top,
+        right,
+        bottom,
+        width: right - x,
+        height: bottom - top,
+        centerX: (x + right) / 2,
+        sourceItems: ordered
+      };
+    })
+    .filter((line) => line.text)
+    .sort((a, b) => {
+      const dy = a.top - b.top;
+      if (Math.abs(dy) > rowTolerance) return dy;
+      return a.x - b.x;
+    });
+}
+
+function extractQuestionNumber(text) {
+  const clean = normalizePdfText(text);
+  const namedPatterns = [
+    /\bPREGUNTA\s*(?:N(?:RO|ÚMERO|UMERO|[.]?\s*°)?\.?\s*)?[:#-]?\s*(\d{1,3})\b/i,
+    /\bPREGUNTA\s*N\s*[.°º]*\s*(\d{1,3})\b/i,
+    /\bPREGUNTA\s*(\d{1,3})\b/i
+  ];
+
+  for (const pattern of namedPatterns) {
+    const match = clean.match(pattern);
+    if (match) return match[1];
+  }
+
+  const simple = clean.match(/^\s*(\d{1,3})\s*[.)-]\s+/);
+  return simple ? simple[1] : null;
+}
+
+function findQuestionStarts(lines, rawItems) {
+  const starts = [];
+  const seen = new Set();
+
+  function add(line, number, source = "line") {
+    if (!number) return;
+    const key = `${number}:${Math.round(line.x / 5)}:${Math.round(line.top / 5)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    starts.push({ line, number: String(number), source });
+  }
+
+  lines.forEach((line) => add(line, extractQuestionNumber(line.text), "line"));
+
+  for (const line of lines) {
+    const clean = normalizePdfText(line.text);
+    if (!/\bPREGUNTA\b/i.test(clean) || extractQuestionNumber(clean)) continue;
+
+    const nearby = rawItems
+      .filter((item) => {
+        const sameBand =
+          Math.abs(item.top - line.top) <= Math.max(14, line.height * 1.5);
+        const closeX = item.x >= line.x - 8 && item.x <= line.right + 90;
+        return sameBand && closeX;
+      })
+      .sort((a, b) => a.x - b.x);
+
+    for (const item of nearby) {
+      const match = normalizePdfText(item.text).match(/^\D*(\d{1,3})\D*$/);
+      if (match) {
+        add(line, match[1], "nearby-number");
+        break;
+      }
+    }
+  }
+
+  return starts.sort((a, b) => {
+    const dy = a.line.top - b.line.top;
+    if (Math.abs(dy) > 5) return dy;
+    return a.line.x - b.line.x;
+  });
+}
+
+function extractAlternativeRuns(text) {
+  const clean = normalizePdfText(text);
+  const regex = /(?:^|\s)\(?([A-E])\s*[).:-]\s*/gi;
+  const matches = [];
+  let match;
+
+  while ((match = regex.exec(clean))) {
+    matches.push({
+      letter: match[1].toUpperCase(),
+      markerStart: match.index + (match[0].startsWith(" ") ? 1 : 0),
+      contentStart: regex.lastIndex
+    });
+  }
+
+  return matches.map((entry, index) => {
+    const next = matches[index + 1];
+    const textPart = clean.slice(
+      entry.contentStart,
+      next ? next.markerStart : clean.length
+    );
+
+    return {
+      letter: entry.letter,
+      text: normalizePdfText(textPart),
+      markerStart: entry.markerStart
+    };
+  });
+}
+
+function extractRawAlternativeMarker(text) {
+  const clean = normalizePdfText(text);
+  const strict = clean.match(/^\(?([A-E])\s*[).:-]\s*$/i);
+  if (strict) return strict[1].toUpperCase();
+
+  const attached = clean.match(/^\(?([A-E])\s*[).:-]\s*(?=\S)/i);
+  return attached ? attached[1].toUpperCase() : null;
+}
+
+function isStructuralMarker(text) {
+  const clean = normalizePdfText(text);
+  return /^(?:TEXTO|LECTURA|INFOGRAF[IÍ]A|HABILIDAD(?:ES)?|PREGUNTA|CASO|POEMA|FRAGMENTO|PASO|FIGURA)\b/i.test(clean);
+}
+
+function isHardBoundaryMarker(text) {
+  const clean = normalizePdfText(text);
+  return /^(?:TEXTO\s*(?:N|NRO|NÚMERO|NUMERO)?|LECTURA|INFOGRAF[IÍ]A|HABILIDAD(?:ES)?|CASO|POEMA|FRAGMENTO)\b/i.test(clean);
+}
+
+
+function extractAlternativesInsideCrop(rawItems, crop) {
+  if (!crop || !rawItems?.length) return [];
+
+  const left = crop.x - 3;
+  const top = crop.y - 3;
+  const right = crop.x + crop.width + 3;
+  const bottom = crop.y + crop.height + 3;
+
+  // IMPORTANT: alternatives are searched only inside the selected question.
+  // Using the item's center avoids importing text from the neighboring column
+  // when PDF.js reports an unusually wide text box.
+  const insideItems = rawItems.filter((item) => {
+    const centerX = item.x + item.width / 2;
+    const centerY = item.top + item.height / 2;
+    return (
+      centerX >= left &&
+      centerX <= right &&
+      centerY >= top &&
+      centerY <= bottom
+    );
+  });
+
+  if (!insideItems.length) return [];
+
+  const localLines = groupTextItemsIntoLines(insideItems);
+  const alternativesByLetter = new Map();
+
+  function register(candidate) {
+    if (!candidate?.letter) return;
+
+    const cleanText = normalizePdfText(candidate.text || '');
+    const normalized = { ...candidate, text: cleanText };
+    const existing = alternativesByLetter.get(normalized.letter);
+
+    if (!existing) {
+      alternativesByLetter.set(normalized.letter, normalized);
+      return;
+    }
+
+    const score = (value) =>
+      (value.text || '').length * 2 +
+      (value.source === 'line-run' ? 8 : 0) +
+      (value.source === 'raw-marker' ? 5 : 0);
+
+    if (score(normalized) > score(existing)) {
+      alternativesByLetter.set(normalized.letter, normalized);
+    }
+  }
+
+  // Pass 1: reconstructed lines. This handles both vertical options and
+  // horizontal layouts such as: A) 8   B) 9   C) 5.
+  for (const line of localLines) {
+    const runs = extractAlternativeRuns(line.text);
+
+    for (const run of runs) {
+      register({
+        letter: run.letter,
+        text: run.text,
+        top: line.top,
+        bottom: line.bottom,
+        x: line.x,
+        right: line.right,
+        source: 'line-run'
+      });
+    }
+  }
+
+  // Pass 2: raw PDF items. Some PDFs separate "A)" and "8" into different
+  // objects. We rebuild the value from objects on the same visual row.
+  const markers = insideItems
+    .map((item) => {
+      const clean = normalizePdfText(item.text);
+      // If a single PDF object already contains several alternatives, the
+      // line-run pass above separates them correctly. Do not let the raw
+      // fallback collapse B/C/D/E into the text of A.
+      if (extractAlternativeRuns(clean).length > 1) return null;
+      const match = clean.match(/^\(?([A-E])\s*[).:-]\s*(.*)$/i);
+      if (!match) return null;
+      return {
+        ...item,
+        letter: match[1].toUpperCase(),
+        initialText: normalizePdfText(match[2] || '')
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => {
+      const dy = a.top - b.top;
+      if (Math.abs(dy) > 6) return dy;
+      return a.x - b.x;
+    });
+
+  markers.forEach((marker, index) => {
+    const sameRowMarkers = markers
+      .filter((other) =>
+        other !== marker &&
+        Math.abs(other.top - marker.top) <= Math.max(7, marker.height * 0.9) &&
+        other.x > marker.x
+      )
+      .sort((a, b) => a.x - b.x);
+
+    const nextSameRowMarker = sameRowMarkers[0] || null;
+
+    const rowContent = insideItems
+      .filter((item) => {
+        if (item === marker) return false;
+        const sameRow = Math.abs(item.top - marker.top) <= Math.max(7, marker.height * 0.95);
+        if (!sameRow) return false;
+        if (item.x < marker.right - 2) return false;
+        if (nextSameRowMarker && item.x >= nextSameRowMarker.x - 2) return false;
+        return true;
+      })
+      .sort((a, b) => a.x - b.x)
+      .map((item) => normalizePdfText(item.text))
+      .filter((text) => !/^\(?[A-E]\s*[).:-]\s*$/i.test(text));
+
+    let reconstructed = normalizePdfText(
+      [marker.initialText, ...rowContent].filter(Boolean).join(' ')
+    );
+
+    // For vertically listed prose alternatives, include wrapped continuation
+    // lines until the next alternative marker below.
+    const nextBelow = markers
+      .filter((other) => other.top > marker.top + Math.max(7, marker.height * 0.75))
+      .sort((a, b) => a.top - b.top)[0];
+
+    if (!nextSameRowMarker) {
+      const continuationBottom = nextBelow ? nextBelow.top - 2 : bottom;
+      const continuations = localLines
+        .filter((line) =>
+          line.top > marker.bottom - 1 &&
+          line.top < continuationBottom &&
+          line.x >= marker.x - 4 &&
+          line.x <= right &&
+          extractAlternativeRuns(line.text).length === 0
+        )
+        .sort((a, b) => a.top - b.top)
+        .map((line) => line.text);
+
+      reconstructed = normalizePdfText(
+        [reconstructed, ...continuations].filter(Boolean).join(' ')
+      );
+    }
+
+    register({
+      letter: marker.letter,
+      text: reconstructed,
+      top: marker.top,
+      bottom: marker.bottom,
+      x: marker.x,
+      right: marker.right,
+      source: 'raw-marker'
+    });
+  });
+
+  // V11: recuperación quirúrgica de la alternativa A.
+  // Algunos PDFs separan visualmente "A" del texto y no incluyen ")" o "."
+  // en el objeto de texto. Si B/C/D/E ya fueron encontrados, buscamos un
+  // objeto "A" aislado dentro del MISMO recorte y reconstruimos solamente
+  // el bloque que termina justo antes de B. Así evitamos alterar la geometría
+  // que ya funciona bien.
+  if (
+    !alternativesByLetter.has("A") &&
+    ["B", "C", "D", "E"].filter((letter) =>
+      alternativesByLetter.has(letter)
+    ).length >= 3
+  ) {
+    const known = [...alternativesByLetter.values()]
+      .filter((item) => item.letter !== "A")
+      .sort((a, b) => {
+        const dy = a.top - b.top;
+        if (Math.abs(dy) > 7) return dy;
+        return a.x - b.x;
+      });
+
+    const firstKnown = known[0] || null;
+    const markerXs = known
+      .map((item) => Number(item.x))
+      .filter((value) => Number.isFinite(value));
+
+    const anchorX = markerXs.length
+      ? markerXs.sort((a, b) => a - b)[Math.floor(markerXs.length / 2)]
+      : left;
+
+    const bareACandidates = insideItems
+      .filter((item) => {
+        const clean = normalizePdfText(item.text);
+        if (!/^\(?A\s*[).:-]?\s*$/i.test(clean)) return false;
+
+        const nearMarkerColumn =
+          Math.abs(item.x - anchorX) <= Math.max(42, crop.width * 0.12);
+
+        const notBelowKnown =
+          !firstKnown ||
+          item.top <= firstKnown.top + Math.max(8, item.height);
+
+        return nearMarkerColumn && notBelowKnown;
+      })
+      .sort((a, b) => {
+        // Prefer the A closest to the first detected alternative.
+        if (firstKnown) {
+          const da = Math.abs(firstKnown.top - a.top);
+          const db = Math.abs(firstKnown.top - b.top);
+          if (Math.abs(da - db) > 2) return da - db;
+        }
+        return b.top - a.top;
+      });
+
+    const markerA = bareACandidates[0];
+
+    if (markerA) {
+      const sameRowKnown = known
+        .filter((item) =>
+          Math.abs(item.top - markerA.top) <= Math.max(8, markerA.height) &&
+          item.x > markerA.x
+        )
+        .sort((a, b) => a.x - b.x);
+
+      const nextSameRow = sameRowKnown[0] || null;
+
+      const sameRowText = insideItems
+        .filter((item) => {
+          if (item === markerA) return false;
+
+          const sameRow =
+            Math.abs(item.top - markerA.top) <=
+            Math.max(8, markerA.height * 1.05);
+
+          if (!sameRow) return false;
+          if (item.x < markerA.right - 2) return false;
+          if (nextSameRow && item.x >= nextSameRow.x - 2) return false;
+
+          const clean = normalizePdfText(item.text);
+          return !/^\(?[A-E]\s*[).:-]?\s*$/i.test(clean);
+        })
+        .sort((a, b) => a.x - b.x)
+        .map((item) => normalizePdfText(item.text))
+        .filter(Boolean);
+
+      let reconstructed = normalizePdfText(sameRowText.join(" "));
+
+      // Si las alternativas son verticales, añadir las líneas envueltas
+      // hasta B (o hasta la primera alternativa conocida).
+      if (!nextSameRow) {
+        const stopTop = firstKnown ? firstKnown.top - 2 : bottom;
+
+        const continuation = localLines
+          .filter((line) => {
+            if (line.top <= markerA.bottom - 1 || line.top >= stopTop) {
+              return false;
+            }
+
+            if (line.x < markerA.x - 4 || line.x > right) {
+              return false;
+            }
+
+            const clean = normalizePdfText(line.text);
+            if (/^\(?[B-E]\s*[).:-]?/i.test(clean)) return false;
+            if (isStructuralMarker(clean)) return false;
+
+            return true;
+          })
+          .sort((a, b) => a.top - b.top)
+          .map((line) => {
+            // Quitar un posible "A" inicial si la reconstrucción de línea
+            // volvió a incorporar el marcador.
+            return normalizePdfText(
+              line.text.replace(/^\(?A\s*[).:-]?\s*/i, "")
+            );
+          })
+          .filter(Boolean);
+
+        reconstructed = normalizePdfText(
+          [reconstructed, ...continuation].filter(Boolean).join(" ")
+        );
+      }
+
+      if (reconstructed) {
+        alternativesByLetter.set("A", {
+          letter: "A",
+          text: reconstructed,
+          top: markerA.top,
+          bottom: markerA.bottom,
+          x: markerA.x,
+          right: markerA.right,
+          source: "recovered-bare-a"
+        });
+      }
+    }
+  }
+
+  return [...alternativesByLetter.values()]
+    .sort((a, b) => a.letter.localeCompare(b.letter))
+    .map(({ letter, text }) => ({ letter, text }));
+}
+
+function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
+  if (!lines.length || !canvasWidth || !canvasHeight) return [];
+
+  const rawQuestions = findQuestionStarts(lines, rawItems);
+  if (!rawQuestions.length) return [];
+
+  const centers = rawQuestions
+    .map((item) => item.line.centerX)
+    .filter((value) => Number.isFinite(value));
+
+  // Primary detector: preserve the V9 behavior that already works well on
+  // pages such as Questions 20–23.
+  const hasLeft = centers.some((value) => value < canvasWidth * 0.45);
+  const hasRight = centers.some((value) => value > canvasWidth * 0.55);
+  let twoColumns = hasLeft && hasRight;
+  let columnSplitX = canvasWidth / 2;
+  let columnDetectionMode = twoColumns ? "classic" : "single";
+
+  // V10 surgical fallback: some PDFs place the left-column headings slightly
+  // closer to the centre, so the old 45/55% rule can miss an obvious two-column
+  // page. Only when the classic detector fails, cluster question headings by
+  // their X positions and look for one large visual gap. This leaves pages that
+  // V9 already handled correctly completely unchanged.
+  if (!twoColumns && centers.length >= 2) {
+    const sortedCenters = [...centers].sort((a, b) => a - b);
+    let largestGap = 0;
+    let splitIndex = -1;
+
+    for (let i = 0; i < sortedCenters.length - 1; i += 1) {
+      const gap = sortedCenters[i + 1] - sortedCenters[i];
+      if (gap > largestGap) {
+        largestGap = gap;
+        splitIndex = i;
+      }
+    }
+
+    const minimumUsefulGap = Math.max(70, canvasWidth * 0.14);
+
+    if (splitIndex >= 0 && largestGap >= minimumUsefulGap) {
+      const leftGroup = sortedCenters.slice(0, splitIndex + 1);
+      const rightGroup = sortedCenters.slice(splitIndex + 1);
+
+      if (leftGroup.length && rightGroup.length) {
+        const leftEdge = leftGroup[leftGroup.length - 1];
+        const rightEdge = rightGroup[0];
+        const proposedSplit = (leftEdge + rightEdge) / 2;
+
+        // Reject pathological splits near the outer margins.
+        if (
+          proposedSplit > canvasWidth * 0.32 &&
+          proposedSplit < canvasWidth * 0.68
+        ) {
+          twoColumns = true;
+          columnSplitX = proposedSplit;
+          columnDetectionMode = "cluster-fallback";
+        }
+      }
+    }
+  }
+
+  // V17 surgical fallback: a page can still be two-column even when ALL
+  // question headings are on just one side. This happens when the opposite
+  // side contains the continuation of a question/text from the previous page.
+  // The previous detectors only looked at question headings, so they treated
+  // that page as a single column and allowed a right-side question to absorb
+  // prose from the left side.
+  //
+  // This fallback only runs if V9/V10 did NOT already detect two columns.
+  // Therefore pages such as Question 22, which already work correctly, keep
+  // exactly the same geometry.
+  if (!twoColumns && centers.length >= 1) {
+    const allHeadingsRight = centers.every(
+      (value) => value > canvasWidth * 0.56
+    );
+    const allHeadingsLeft = centers.every(
+      (value) => value < canvasWidth * 0.44
+    );
+
+    if (allHeadingsRight || allHeadingsLeft) {
+      const oppositeItems = rawItems.filter((item) => {
+        const clean = normalizePdfText(item.text);
+        if (!clean || clean.length < 2) return false;
+
+        const centerX = item.x + item.width / 2;
+        return allHeadingsRight
+          ? centerX < canvasWidth * 0.46
+          : centerX > canvasWidth * 0.54;
+      });
+
+      const oppositeLines = groupTextItemsIntoLines(oppositeItems)
+        .filter((line) => normalizePdfText(line.text).length >= 5);
+
+      // Require meaningful prose on the opposite side, not a page number,
+      // watermark or isolated label. This keeps true single-column pages safe.
+      const proseCharacterCount = oppositeLines.reduce(
+        (sum, line) => sum + normalizePdfText(line.text).length,
+        0
+      );
+
+      const enoughOppositeContent =
+        oppositeLines.length >= 4 && proseCharacterCount >= 90;
+
+      if (enoughOppositeContent) {
+        // Look for the quietest vertical gutter near the center. If PDF text
+        // boxes are wide/noisy, fall back to the exact page midpoint.
+        const gutterCandidates = [
+          0.46, 0.47, 0.48, 0.49, 0.50, 0.51, 0.52, 0.53, 0.54
+        ].map((ratio) => {
+          const x = canvasWidth * ratio;
+          const band = canvasWidth * 0.018;
+          const crossings = rawItems.filter((item) => {
+            const itemLeft = item.x;
+            const itemRight = item.x + item.width;
+            return itemLeft < x + band && itemRight > x - band;
+          }).length;
+
+          return { x, crossings };
+        });
+
+        gutterCandidates.sort((a, b) => a.crossings - b.crossings);
+        const bestGutter = gutterCandidates[0];
+
+        twoColumns = true;
+        columnSplitX = bestGutter?.x || canvasWidth / 2;
+        columnDetectionMode = allHeadingsRight
+          ? "one-sided-right-fallback"
+          : "one-sided-left-fallback";
+      }
+    }
+  }
+
+  function getColumn(line) {
+    if (!twoColumns) return "single";
+    return (line.centerX ?? line.x) < columnSplitX ? "left" : "right";
+  }
+
+  const linesWithColumns = lines.map((line) => ({
+    ...line,
+    column: getColumn(line)
+  }));
+
+  const rawWithColumns = rawItems.map((item) => ({
+    ...item,
+    right: item.x + item.width,
+    bottom: item.top + item.height,
+    centerX: item.x + item.width / 2,
+    column: getColumn({
+      x: item.x,
+      centerX: item.x + item.width / 2
+    })
+  }));
+
+  const questionStarts = rawQuestions.map((item) => ({
+    ...item.line,
+    number: item.number,
+    column: getColumn(item.line),
+    boundaryType: "question"
+  }));
+
+  const hardMarkers = linesWithColumns
+    .filter((line) => isHardBoundaryMarker(line.text))
+    .filter((line) => !extractQuestionNumber(line.text))
+    .map((line) => ({ ...line, boundaryType: "section" }));
+
+  const preliminary = rawQuestions.map((question) => {
+    const startLine = { ...question.line, column: getColumn(question.line) };
+    const column = startLine.column;
+    const minBoundaryTop =
+      startLine.top + Math.max(10, startLine.height * 0.9);
+
+    const candidateBoundaries = [
+      ...questionStarts.filter(
+        (marker) =>
+          marker.column === column &&
+          marker.top > minBoundaryTop &&
+          !(
+            String(marker.number) === String(question.number) &&
+            Math.abs(marker.top - startLine.top) < 12
+          )
+      ),
+      ...hardMarkers.filter(
+        (marker) =>
+          marker.column === column &&
+          marker.top > minBoundaryTop
+      )
+    ].sort((a, b) => a.top - b.top);
+
+    const nextBoundary = candidateBoundaries[0] || null;
+
+    const regionBottom = nextBoundary
+      ? Math.max(startLine.bottom + 28, nextBoundary.top - 8)
+      : canvasHeight - Math.max(18, canvasHeight * 0.018);
+
+    const regionLines = linesWithColumns.filter(
+      (line) =>
+        line.column === column &&
+        line.top >= startLine.top - 3 &&
+        line.top < regionBottom
+    );
+
+    const regionRaw = rawWithColumns.filter(
+      (item) =>
+        item.column === column &&
+        item.top >= startLine.top - 3 &&
+        item.top < regionBottom
+    );
+
+    const alternativesByLetter = new Map();
+
+    function registerAlternative(candidate) {
+      const existing = alternativesByLetter.get(candidate.letter);
+      if (!existing) {
+        alternativesByLetter.set(candidate.letter, candidate);
+        return;
+      }
+
+      const existingScore =
+        (existing.text || "").length +
+        (existing.source === "line" ? 5 : 0);
+
+      const candidateScore =
+        (candidate.text || "").length +
+        (candidate.source === "line" ? 5 : 0);
+
+      if (candidateScore > existingScore) {
+        alternativesByLetter.set(candidate.letter, candidate);
+      }
+    }
+
+    for (const line of regionLines) {
+      if (line.top <= startLine.top + 2) continue;
+
+      const runs = extractAlternativeRuns(line.text);
+      runs.forEach((run) => {
+        const fraction =
+          line.text.length > 0 ? run.markerStart / line.text.length : 0;
+
+        registerAlternative({
+          letter: run.letter,
+          text: run.text,
+          top: line.top,
+          bottom: line.bottom,
+          x: line.x + line.width * fraction,
+          right: line.right,
+          source: "line"
+        });
+      });
+    }
+
+    const rawMarkers = regionRaw
+      .map((item) => ({
+        ...item,
+        letter: extractRawAlternativeMarker(item.text)
+      }))
+      .filter((item) => item.letter)
+      .sort((a, b) => {
+        const dy = a.top - b.top;
+        if (Math.abs(dy) > 6) return dy;
+        return a.x - b.x;
+      });
+
+    rawMarkers.forEach((marker, markerIndex) => {
+      const nextMarker = rawMarkers[markerIndex + 1];
+
+      const sameRowLines = regionLines
+        .filter((line) => {
+          const sameRow =
+            Math.abs(line.top - marker.top) <=
+            Math.max(8, marker.height * 0.9);
+
+          if (!sameRow || line.right <= marker.x) return false;
+
+          if (
+            nextMarker &&
+            Math.abs(nextMarker.top - marker.top) <= 8 &&
+            line.x >= nextMarker.x - 2
+          ) {
+            return false;
+          }
+
+          return true;
+        })
+        .sort((a, b) => a.x - b.x);
+
+      const reconstructed = normalizePdfText(
+        sameRowLines
+          .map((line) => {
+            const runs = extractAlternativeRuns(line.text);
+            const own = runs.find((run) => run.letter === marker.letter);
+
+            return own
+              ? own.text
+              : line.text.replace(/^\(?[A-E]\s*[).:-]\s*/i, "");
+          })
+          .join(" ")
+      );
+
+      registerAlternative({
+        letter: marker.letter,
+        text: reconstructed,
+        top: marker.top,
+        bottom: Math.max(
+          marker.bottom,
+          ...sameRowLines.map((line) => line.bottom),
+          marker.bottom
+        ),
+        x: marker.x,
+        right: Math.max(
+          marker.right,
+          ...sameRowLines.map((line) => line.right),
+          marker.right
+        ),
+        source: "raw-marker"
+      });
+    });
+
+    const alternatives = [...alternativesByLetter.values()].sort(
+      (a, b) => a.letter.localeCompare(b.letter)
+    );
+
+    const lastAlternativeBottom = alternatives.length
+      ? Math.max(...alternatives.map((item) => item.bottom))
+      : null;
+
+    const regionTextBottom = regionLines.length
+      ? Math.max(...regionLines.map((line) => line.bottom))
+      : startLine.bottom;
+
+    let contentBottom;
+
+    if (alternatives.length >= 4 && lastAlternativeBottom) {
+      contentBottom = Math.min(
+        regionBottom,
+        Math.max(lastAlternativeBottom + 18, startLine.bottom + 42)
+      );
+    } else if (nextBoundary) {
+      contentBottom = regionBottom;
+    } else {
+      contentBottom = Math.min(
+        canvasHeight - 8,
+        Math.max(
+          regionTextBottom + 16,
+          lastAlternativeBottom
+            ? lastAlternativeBottom + 20
+            : startLine.bottom + 70
+        )
+      );
+    }
+
+    const contentLines = regionLines.filter(
+      (line) => line.top <= contentBottom + 5
+    );
+
+    let minX = Math.min(
+      ...contentLines.map((line) => line.x),
+      startLine.x
+    );
+
+    let maxX = Math.max(
+      ...contentLines.map((line) => line.right),
+      startLine.right
+    );
+
+    if (twoColumns) {
+      if (column === "left") {
+        minX = Math.max(
+          8,
+          Math.min(minX - 10, canvasWidth * 0.07)
+        );
+
+        maxX = Math.min(
+          canvasWidth * 0.497,
+          Math.max(maxX + 14, canvasWidth * 0.455)
+        );
+      } else {
+        minX = Math.max(
+          canvasWidth * 0.503,
+          Math.min(minX - 10, canvasWidth * 0.545)
+        );
+
+        maxX = Math.min(
+          canvasWidth - 8,
+          Math.max(maxX + 14, canvasWidth * 0.93)
+        );
+      }
+    } else {
+      minX = Math.max(8, minX - 14);
+      maxX = Math.min(canvasWidth - 8, maxX + 14);
+    }
+
+    const top = Math.max(6, startLine.top - 10);
+    const bottom = Math.min(
+      canvasHeight - 6,
+      Math.max(contentBottom, top + 50)
+    );
+
+    const finalCrop = {
+      x: minX,
+      y: top,
+      width: Math.max(40, maxX - minX),
+      height: Math.max(50, bottom - top)
+    };
+
+    // V9: keep the proven V8 geometry, but NEVER take alternatives from
+    // outside the final question rectangle. This prevents cross-column leaks.
+    const strictAlternatives = extractAlternativesInsideCrop(
+      rawItems,
+      finalCrop
+    );
+
+    return {
+      number: question.number,
+      column,
+      alternatives: strictAlternatives,
+      crop: finalCrop,
+      headline: startLine.text,
+      source: question.source,
+      columnDetectionMode,
+      columnSplitX
+    };
+  });
+
+  const letterRank = { A: 1, B: 2, C: 3, D: 4, E: 5 };
+
+  const maxObservedRank = Math.max(
+    0,
+    ...preliminary.flatMap((detection) =>
+      detection.alternatives.map((alt) => letterRank[alt.letter] || 0)
+    )
+  );
+
+  const expectedRank = maxObservedRank >= 4 ? maxObservedRank : 0;
+  const expectedLetters = ["A", "B", "C", "D", "E"].slice(0, expectedRank);
+
+  const finalized = preliminary.map((detection) => {
+    const detectedLetters = detection.alternatives.map((alt) => alt.letter);
+    const missingLetters = expectedLetters.filter(
+      (letter) => !detectedLetters.includes(letter)
+    );
+
+    const altCount = detection.alternatives.length;
+    let confidence = "revisar";
+
+    if (
+      expectedRank &&
+      missingLetters.length === 0 &&
+      altCount >= 4
+    ) {
+      confidence = "alta";
+    } else if (altCount >= 3) {
+      confidence = "media";
+    }
+
+    return {
+      ...detection,
+      detectedLetters,
+      missingLetters,
+      expectedAlternativeCount: expectedRank || null,
+      confidence,
+      needsReview: confidence !== "alta"
+    };
+  });
+
+  return finalized.sort((a, b) => {
+    const aNum = Number(a.number);
+    const bNum = Number(b.number);
+
+    if (Number.isFinite(aNum) && Number.isFinite(bNum)) {
+      return aNum - bNum;
+    }
+
+    return String(a.number).localeCompare(String(b.number));
+  });
+}
+
+
+const BACKUP_FORMAT = 'COPACABANA_EXAM_BACKUP';
+const BACKUP_SCHEMA_VERSION = 1;
+
+function sanitizeBackupFileName(value = 'examen') {
+  return String(value)
+    .replace(/\.pdf$/i, '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim() || 'examen';
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+function base64ToBlob(base64, type = 'application/octet-stream') {
+  const binary = atob(base64 || '');
+  const bytes = new Uint8Array(binary.length);
+
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+
+  return new Blob([bytes], { type });
+}
+
+async function serializeBlob(blob) {
+  if (!(blob instanceof Blob)) return null;
+
+  return {
+    __copacabanaBlob: true,
+    type: blob.type || 'application/octet-stream',
+    data: await blobToBase64(blob)
+  };
+}
+
+function hydrateSerializedBlob(value) {
+  if (!value?.__copacabanaBlob) return value;
+  return base64ToBlob(value.data, value.type);
+}
+
+async function compressBackupText(text) {
+  const plainBlob = new Blob([text], {
+    type: 'application/json;charset=utf-8'
+  });
+
+  if (typeof CompressionStream === 'undefined') {
+    return plainBlob;
+  }
+
+  const compressedStream = plainBlob
+    .stream()
+    .pipeThrough(new CompressionStream('gzip'));
+
+  return new Response(compressedStream).blob();
+}
+
+async function readBackupText(file) {
+  const header = new Uint8Array(
+    await file.slice(0, 2).arrayBuffer()
+  );
+
+  const isGzip = header[0] === 0x1f && header[1] === 0x8b;
+
+  if (!isGzip) {
+    return file.text();
+  }
+
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error(
+      'Este navegador no puede descomprimir el respaldo. Usa una versión reciente de Chrome o Edge.'
+    );
+  }
+
+  const decompressedStream = file
+    .stream()
+    .pipeThrough(new DecompressionStream('gzip'));
+
+  return new Response(decompressedStream).text();
+}
+
+function omitImportStorageFields(row = {}) {
+  const {
+    id,
+    originalId,
+    imageUrl,
+    ...clean
+  } = row;
+
+  return clean;
+}
+
+
+const EXAM_CONFIG_STORAGE_PREFIX = "copacabana_exam_config_v1:";
+
+function createDefaultExamConfig(pdfName = "") {
+  return {
+    title: String(pdfName || "")
+      .replace(/\.pdf$/i, "")
+      .replace(/[_-]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim() || "Examen",
+    durationMinutes: 120,
+    questionOrder: "normal",
+    showResults: true,
+    allowBack: true,
+    instructions:
+      "Lee cada pregunta con atención y selecciona una sola alternativa. Revisa tus respuestas antes de finalizar.",
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function loadLocalExamConfig(pdfName = "") {
+  if (!pdfName) return createDefaultExamConfig("");
+
+  try {
+    const raw = localStorage.getItem(
+      `${EXAM_CONFIG_STORAGE_PREFIX}${pdfName}`
+    );
+
+    if (!raw) return createDefaultExamConfig(pdfName);
+
+    const parsed = JSON.parse(raw);
+    const fallback = createDefaultExamConfig(pdfName);
+
+    return {
+      ...fallback,
+      ...parsed,
+      durationMinutes: Number.isFinite(Number(parsed?.durationMinutes))
+        ? Math.max(0, Number(parsed.durationMinutes))
+        : fallback.durationMinutes,
+      questionOrder:
+        parsed?.questionOrder === "random"
+          ? "random"
+          : "normal",
+      showResults:
+        typeof parsed?.showResults === "boolean"
+          ? parsed.showResults
+          : fallback.showResults,
+      allowBack:
+        typeof parsed?.allowBack === "boolean"
+          ? parsed.allowBack
+          : fallback.allowBack
+    };
+  } catch (error) {
+    console.error(error);
+    return createDefaultExamConfig(pdfName);
+  }
+}
+
+function persistLocalExamConfig(pdfName, config) {
+  if (!pdfName) return;
+
+  localStorage.setItem(
+    `${EXAM_CONFIG_STORAGE_PREFIX}${pdfName}`,
+    JSON.stringify({
+      ...config,
+      updatedAt: new Date().toISOString()
+    })
+  );
+}
+
+function App() {
+  const [pdf, setPdf] = useState(null);
+  const [fileName, setFileName] = useState("");
+  const [pageNumber, setPageNumber] = useState(1);
+  const [status, setStatus] = useState("Selecciona un PDF para comenzar.");
+  const [crop, setCrop] = useState(null);
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [previewBlob, setPreviewBlob] = useState(null);
+  const [questionNumber, setQuestionNumber] = useState("");
+  const [questionContextId, setQuestionContextId] = useState("");
+  const [correctAnswer, setCorrectAnswer] = useState("");
+  const [answerKeyOpen, setAnswerKeyOpen] = useState(false);
+  const [bankOpen, setBankOpen] = useState(false);
+  const [answerKeyFilter, setAnswerKeyFilter] = useState("all");
+  const [answerSavingId, setAnswerSavingId] = useState(null);
+
+  // V19: respaldo portátil del examen. No usa servidor ni almacenamiento externo.
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupAction, setBackupAction] = useState('');
+  const [backupProgress, setBackupProgress] = useState({
+    current: 0,
+    total: 0
+  });
+  const [importedBackupInfo, setImportedBackupInfo] = useState(null);
+
+  // V20: configuración del examen para la futura interfaz del alumno.
+  // Se guarda en localStorage y también viaja dentro del respaldo .copacabana.
+  const [examConfig, setExamConfig] = useState(
+    createDefaultExamConfig("")
+  );
+  const [examConfigSavedAt, setExamConfigSavedAt] = useState("");
+  const [examConfigDirty, setExamConfigDirty] = useState(false);
+  const [examConfigPanelOpen, setExamConfigPanelOpen] = useState(false);
+
+  const [isDrawing, setIsDrawing] = useState(false);
+  const [savedQuestions, setSavedQuestions] = useState([]);
+  const [savedContexts, setSavedContexts] = useState([]);
+  const [contextTitle, setContextTitle] = useState("");
+  const [contextTargetId, setContextTargetId] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [savingContext, setSavingContext] = useState(false);
+  const [interactionMode, setInteractionMode] = useState("question");
+  const [pageDetections, setPageDetections] = useState([]);
+  const [detectedAlternatives, setDetectedAlternatives] = useState([]);
+  const [pageHasText, setPageHasText] = useState(false);
+  const [keepContextForNext, setKeepContextForNext] = useState(false);
+  const [hasSuggestedCrop, setHasSuggestedCrop] = useState(false);
+  const [cropAdjusted, setCropAdjusted] = useState(false);
+  const [pageTextItems, setPageTextItems] = useState([]);
+
+  // V12: una pregunta puede tener uno o varios bloques visuales.
+  // El recorte principal sigue usando exactamente la lógica anterior.
+  const [continuationBlocks, setContinuationBlocks] = useState([]);
+  const [addingContinuation, setAddingContinuation] = useState(false);
+  const [continuationDraft, setContinuationDraft] = useState(null);
+
+  // V13: continuación opcional de una pregunta en páginas posteriores.
+  // El flujo normal y el multibloque de una misma página no cambian.
+  const [crossPageMode, setCrossPageMode] = useState(false);
+  const [crossPageDraft, setCrossPageDraft] = useState(null);
+  const [crossPagePartCount, setCrossPagePartCount] = useState(0);
+
+  // V15: mapa completo del examen. Solo conserva metadatos ligeros;
+  // las páginas se analizan en el navegador y no se suben a ningún servidor.
+  const [examAnalysis, setExamAnalysis] = useState([]);
+  const [examAnalysisOpen, setExamAnalysisOpen] = useState(false);
+  const [examAnalysisRunning, setExamAnalysisRunning] = useState(false);
+  const [examAnalysisFilter, setExamAnalysisFilter] = useState("all");
+  const [examAnalysisProgress, setExamAnalysisProgress] = useState({
+    current: 0,
+    total: 0
+  });
+  const [examAnalysisMeta, setExamAnalysisMeta] = useState({
+    pagesWithoutText: 0,
+    pagesWithTextNoQuestions: 0,
+    errors: 0
+  });
+  const [pendingExamJump, setPendingExamJump] = useState(null);
+  const [pageDetectionsPage, setPageDetectionsPage] = useState(null);
+
+  // V16: guardado automático de las preguntas de confianza alta que resten.
+  // Todo ocurre localmente en IndexedDB; Vercel no procesa ni almacena el PDF.
+  const [bulkSaveRunning, setBulkSaveRunning] = useState(false);
+  const [bulkSaveProgress, setBulkSaveProgress] = useState({
+    current: 0,
+    total: 0,
+    question: ""
+  });
+  const [bulkSaveFailed, setBulkSaveFailed] = useState([]);
+
+  const canvasRef = useRef(null);
+  const overlayRef = useRef(null);
+  const startPointRef = useRef(null);
+  const cropRef = useRef(null);
+  const cropInteractionRef = useRef(null);
+  const suggestedCropRef = useRef(null);
+  const previewUrlRef = useRef("");
+  const savedUrlsRef = useRef([]);
+  const contextUrlsRef = useRef([]);
+  const livePreviewLastAtRef = useRef(0);
+  const livePreviewSequenceRef = useRef(0);
+
+  const continuationBlocksRef = useRef([]);
+  const continuationDraftRef = useRef(null);
+  const continuationInteractionRef = useRef(null);
+  const continuationDrawingRef = useRef(false);
+  const addingContinuationRef = useRef(false);
+
+  const crossPageModeRef = useRef(false);
+  const crossPageOriginRef = useRef(null);
+  const crossPagePartsRef = useRef([]);
+  const crossPageAlternativesRef = useRef([]);
+  const crossPageDraftRef = useRef(null);
+  const crossPageDraftBlobRef = useRef(null);
+  const crossPageInteractionRef = useRef(null);
+  const crossPageDrawingRef = useRef(false);
+  const crossPagePreviewSequenceRef = useRef(0);
+
+  const examAnalysisCancelRef = useRef(false);
+  const questionWorkspaceRef = useRef(null);
+
+  useEffect(() => {
+    if (!fileName) {
+      setExamConfig(createDefaultExamConfig(""));
+      setExamConfigSavedAt("");
+      setExamConfigDirty(false);
+      return;
+    }
+
+    const loaded = loadLocalExamConfig(fileName);
+    setExamConfig(loaded);
+    setExamConfigSavedAt(loaded.updatedAt || "");
+    setExamConfigDirty(false);
+  }, [fileName]);
+
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
+      savedUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+      contextUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, []);
+
+  function replacePreview(blob) {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = "";
+    }
+
+    if (!blob) {
+      setPreviewUrl("");
+      setPreviewBlob(null);
+      return;
+    }
+
+    const url = URL.createObjectURL(blob);
+    previewUrlRef.current = url;
+    setPreviewUrl(url);
+    setPreviewBlob(blob);
+  }
+
+  async function refreshSaved(pdfName = fileName) {
+    if (!pdfName) {
+      setSavedQuestions([]);
+      return;
+    }
+
+    savedUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    savedUrlsRef.current = [];
+
+    const rows = await getQuestionsByPdf(pdfName);
+    const withUrls = rows.map((row) => {
+      const imageUrl = URL.createObjectURL(row.imageBlob);
+      savedUrlsRef.current.push(imageUrl);
+      return { ...row, imageUrl };
+    });
+
+    setSavedQuestions(withUrls);
+
+    const numeric = rows
+      .map((row) => Number(row.questionNumber))
+      .filter((value) => Number.isFinite(value));
+
+    if (numeric.length) {
+      setQuestionNumber(String(Math.max(...numeric) + 1));
+    }
+  }
+
+  async function refreshContexts(pdfName = fileName) {
+    if (!pdfName) {
+      setSavedContexts([]);
+      return;
+    }
+
+    contextUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    contextUrlsRef.current = [];
+
+    const rows = await getContextsByPdf(pdfName);
+    const withUrls = rows.map((row) => {
+      const pages = (row.pages || []).map((page) => {
+        const imageUrl = URL.createObjectURL(page.imageBlob);
+        contextUrlsRef.current.push(imageUrl);
+        return { ...page, imageUrl };
+      });
+      return { ...row, pages };
+    });
+
+    setSavedContexts(withUrls);
+
+    if (withUrls.length && !contextTargetId) {
+      setContextTargetId(String(withUrls[0].id));
+    }
+  }
+
+  function updateExamConfigField(field, value) {
+    setExamConfig((current) => ({
+      ...current,
+      [field]: value
+    }));
+    setExamConfigDirty(true);
+  }
+
+  function saveExamConfiguration() {
+    if (!fileName) return;
+
+    const normalized = {
+      ...examConfig,
+      title:
+        String(examConfig.title || "").trim() ||
+        createDefaultExamConfig(fileName).title,
+      durationMinutes: Math.max(
+        0,
+        Number(examConfig.durationMinutes) || 0
+      ),
+      questionOrder:
+        examConfig.questionOrder === "random"
+          ? "random"
+          : "normal",
+      showResults: Boolean(examConfig.showResults),
+      allowBack: Boolean(examConfig.allowBack),
+      instructions: String(examConfig.instructions || "").trim(),
+      updatedAt: new Date().toISOString()
+    };
+
+    persistLocalExamConfig(fileName, normalized);
+    setExamConfig(normalized);
+    setExamConfigSavedAt(normalized.updatedAt);
+    setExamConfigDirty(false);
+
+    setStatus(
+      `Configuración de “${normalized.title}” guardada localmente.`
+    );
+  }
+
+  async function exportExamBackup() {
+    if (!fileName || backupBusy) return;
+
+    try {
+      setBackupBusy(true);
+      setBackupAction('export');
+      setBackupProgress({ current: 0, total: 0 });
+
+      const [questionRows, contextRows] = await Promise.all([
+        getQuestionsByPdf(fileName),
+        getContextsByPdf(fileName)
+      ]);
+
+      if (!questionRows.length && !contextRows.length) {
+        setStatus('Todavía no hay preguntas ni lecturas guardadas para respaldar.');
+        return;
+      }
+
+      const totalItems = questionRows.length + contextRows.length;
+      let completed = 0;
+
+      setBackupProgress({
+        current: 0,
+        total: totalItems
+      });
+
+      const serializedContexts = [];
+
+      for (const context of contextRows) {
+        const serializedPages = [];
+
+        for (const page of context.pages || []) {
+          serializedPages.push({
+            ...page,
+            imageBlob: await serializeBlob(page.imageBlob),
+            imageUrl: undefined
+          });
+        }
+
+        serializedContexts.push({
+          ...context,
+          originalId: context.id,
+          pages: serializedPages,
+          id: undefined
+        });
+
+        completed += 1;
+        setBackupProgress({
+          current: completed,
+          total: totalItems
+        });
+
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
+
+      const serializedQuestions = [];
+
+      for (const question of questionRows) {
+        serializedQuestions.push({
+          ...question,
+          originalId: question.id,
+          imageBlob: await serializeBlob(question.imageBlob),
+          imageUrl: undefined,
+          id: undefined
+        });
+
+        completed += 1;
+        setBackupProgress({
+          current: completed,
+          total: totalItems
+        });
+
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
+
+      const answeredCount = questionRows.filter((question) =>
+        /^[A-E]$/.test(String(question.correctAnswer || ''))
+      ).length;
+
+      const backup = {
+        format: BACKUP_FORMAT,
+        schemaVersion: BACKUP_SCHEMA_VERSION,
+        appVersion: 'V19',
+        exportedAt: new Date().toISOString(),
+        pdfName: fileName,
+        stats: {
+          questions: questionRows.length,
+          lectures: contextRows.length,
+          answered: answeredCount
+        },
+        examConfig: {
+          ...examConfig,
+          updatedAt:
+            examConfig.updatedAt ||
+            new Date().toISOString()
+        },
+        questions: serializedQuestions,
+        lectures: serializedContexts
+      };
+
+      setStatus('Comprimiendo respaldo local...');
+
+      const json = JSON.stringify(backup);
+      const outputBlob = await compressBackupText(json);
+      const url = URL.createObjectURL(outputBlob);
+
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `${sanitizeBackupFileName(fileName)}.copacabana`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+
+      const sizeMb = outputBlob.size / (1024 * 1024);
+
+      setStatus(
+        `Respaldo creado: ${questionRows.length} pregunta(s), ${contextRows.length} lectura(s) · ${sizeMb.toFixed(1)} MB.`
+      );
+    } catch (error) {
+      console.error(error);
+      setStatus(
+        `No se pudo exportar el respaldo: ${error?.message || 'error desconocido'}.`
+      );
+    } finally {
+      setBackupBusy(false);
+      setBackupAction('');
+      setBackupProgress({ current: 0, total: 0 });
+    }
+  }
+
+  async function importExamBackup(event) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+
+    if (!file || backupBusy) return;
+
+    try {
+      setBackupBusy(true);
+      setBackupAction('import');
+      setBackupProgress({ current: 0, total: 0 });
+      setStatus('Leyendo respaldo...');
+
+      const backupText = await readBackupText(file);
+      const backup = JSON.parse(backupText);
+
+      if (
+        backup?.format !== BACKUP_FORMAT ||
+        Number(backup?.schemaVersion) !== BACKUP_SCHEMA_VERSION ||
+        !backup?.pdfName ||
+        !Array.isArray(backup?.questions) ||
+        !Array.isArray(backup?.lectures)
+      ) {
+        throw new Error('El archivo no es un respaldo válido de Copacabana.');
+      }
+
+      if (pdf && fileName && fileName !== backup.pdfName) {
+        throw new Error(
+          `Este respaldo pertenece a “${backup.pdfName}”. Carga ese PDF antes de importarlo.`
+        );
+      }
+
+      // Validamos el respaldo COMPLETO antes de tocar datos existentes.
+      // Así un archivo incompleto o incompatible no borra el trabajo local.
+      for (const rawContext of backup.lectures) {
+        for (const page of rawContext.pages || []) {
+          const hydrated = hydrateSerializedBlob(page.imageBlob);
+          if (!(hydrated instanceof Blob)) {
+            throw new Error(
+              `La lectura “${rawContext.title || 'sin nombre'}” contiene una imagen inválida.`
+            );
+          }
+        }
+      }
+
+      for (const rawQuestion of backup.questions) {
+        const hydrated = hydrateSerializedBlob(rawQuestion.imageBlob);
+        if (!(hydrated instanceof Blob)) {
+          throw new Error(
+            `La pregunta ${rawQuestion.questionNumber || ''} contiene una imagen inválida.`
+          );
+        }
+      }
+
+      const [existingQuestions, existingContexts] = await Promise.all([
+        getQuestionsByPdf(backup.pdfName),
+        getContextsByPdf(backup.pdfName)
+      ]);
+
+      if (existingQuestions.length || existingContexts.length) {
+        const replaceExisting = window.confirm(
+          `Ya existen datos locales para “${backup.pdfName}”.\n\n` +
+          `Preguntas actuales: ${existingQuestions.length}\n` +
+          `Lecturas actuales: ${existingContexts.length}\n\n` +
+          `¿Deseas reemplazarlos por este respaldo?`
+        );
+
+        if (!replaceExisting) {
+          setStatus('Importación cancelada. No se modificó ningún dato.');
+          return;
+        }
+
+        await clearExamByPdf(backup.pdfName);
+      }
+
+      const totalItems = backup.questions.length + backup.lectures.length;
+      let completed = 0;
+
+      setBackupProgress({
+        current: 0,
+        total: totalItems
+      });
+
+      const contextIdMap = new Map();
+      const contextTitleMap = new Map();
+
+      for (const rawContext of backup.lectures) {
+        const oldId = rawContext.originalId;
+        const pages = (rawContext.pages || []).map((page) => ({
+          ...page,
+          imageBlob: hydrateSerializedBlob(page.imageBlob),
+          imageUrl: undefined
+        }));
+
+        const contextToSave = {
+          ...omitImportStorageFields(rawContext),
+          pdfName: backup.pdfName,
+          pages
+        };
+
+        const newId = await saveContext(contextToSave);
+
+        if (oldId !== undefined && oldId !== null) {
+          contextIdMap.set(String(oldId), newId);
+          contextTitleMap.set(String(oldId), contextToSave.title || '');
+        }
+
+        completed += 1;
+        setBackupProgress({
+          current: completed,
+          total: totalItems
+        });
+
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
+
+      for (const rawQuestion of backup.questions) {
+        const oldContextId = rawQuestion.contextId;
+        const mappedContextId =
+          oldContextId !== undefined && oldContextId !== null
+            ? contextIdMap.get(String(oldContextId)) || null
+            : null;
+
+        const questionToSave = {
+          ...omitImportStorageFields(rawQuestion),
+          pdfName: backup.pdfName,
+          imageBlob: hydrateSerializedBlob(rawQuestion.imageBlob),
+          contextId: mappedContextId,
+          contextTitle: mappedContextId
+            ? contextTitleMap.get(String(oldContextId)) || rawQuestion.contextTitle || ''
+            : ''
+        };
+
+        if (!(questionToSave.imageBlob instanceof Blob)) {
+          throw new Error(
+            `La pregunta ${rawQuestion.questionNumber || ''} no contiene una imagen válida.`
+          );
+        }
+
+        await saveQuestion(questionToSave);
+
+        completed += 1;
+        setBackupProgress({
+          current: completed,
+          total: totalItems
+        });
+
+        await new Promise((resolve) => window.setTimeout(resolve, 0));
+      }
+
+      const restoredExamConfig = {
+        ...createDefaultExamConfig(backup.pdfName),
+        ...(backup.examConfig || {}),
+        updatedAt:
+          backup.examConfig?.updatedAt ||
+          new Date().toISOString()
+      };
+
+      persistLocalExamConfig(
+        backup.pdfName,
+        restoredExamConfig
+      );
+
+      setExamConfig(restoredExamConfig);
+      setExamConfigSavedAt(restoredExamConfig.updatedAt);
+      setExamConfigDirty(false);
+      setFileName(backup.pdfName);
+
+      await Promise.all([
+        refreshSaved(backup.pdfName),
+        refreshContexts(backup.pdfName)
+      ]);
+
+      const answered = backup.questions.filter((question) =>
+        /^[A-E]$/.test(String(question.correctAnswer || ''))
+      ).length;
+
+      setImportedBackupInfo({
+        pdfName: backup.pdfName,
+        questions: backup.questions.length,
+        lectures: backup.lectures.length,
+        answered,
+        importedAt: new Date().toISOString()
+      });
+
+      if (pdf) {
+        setStatus(
+          `Respaldo restaurado: ${backup.questions.length} pregunta(s), ${backup.lectures.length} lectura(s) y ${answered} clave(s).`
+        );
+      } else {
+        setStatus(
+          `Respaldo restaurado. Para volver a editar recortes, carga el PDF original “${backup.pdfName}”.`
+        );
+      }
+    } catch (error) {
+      console.error(error);
+      const message = error?.message || 'error desconocido';
+
+      setStatus(
+        message.includes('key path') || message.includes('valid key')
+          ? 'No se pudo importar: IndexedDB rechazó una clave interna. Esta versión ya limpia esos identificadores; vuelve a intentar con el mismo archivo de respaldo.'
+          : `No se pudo importar el respaldo: ${message}.`
+      );
+    } finally {
+      setBackupBusy(false);
+      setBackupAction('');
+      setBackupProgress({ current: 0, total: 0 });
+    }
+  }
+
+  async function handlePdf(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    if (file.type !== "application/pdf") {
+      setStatus("Selecciona un archivo PDF válido.");
+      return;
+    }
+
+    try {
+      setStatus("Abriendo PDF...");
+      setImportedBackupInfo(null);
+      replacePreview(null);
+      setCrop(null);
+      cropRef.current = null;
+
+      const buffer = await file.arrayBuffer();
+      const loadedPdf = await pdfjsLib.getDocument({ data: buffer }).promise;
+
+      setPdf(loadedPdf);
+      setFileName(file.name);
+      setPageNumber(1);
+      setQuestionNumber("");
+      setQuestionContextId("");
+      setCorrectAnswer("");
+      setAnswerKeyFilter("all");
+      setContextTargetId("");
+      setPageDetections([]);
+      setPageDetectionsPage(null);
+      setDetectedAlternatives([]);
+      setInteractionMode("question");
+      setExamAnalysis([]);
+      setExamAnalysisOpen(false);
+      setExamAnalysisRunning(false);
+      setExamAnalysisFilter("all");
+      setExamAnalysisProgress({ current: 0, total: loadedPdf.numPages });
+      setExamAnalysisMeta({
+        pagesWithoutText: 0,
+        pagesWithTextNoQuestions: 0,
+        errors: 0
+      });
+      setPendingExamJump(null);
+      examAnalysisCancelRef.current = false;
+      setKeepContextForNext(false);
+      setHasSuggestedCrop(false);
+      setCropAdjusted(false);
+      livePreviewSequenceRef.current += 1;
+      suggestedCropRef.current = null;
+
+      crossPageModeRef.current = false;
+      crossPageOriginRef.current = null;
+      crossPagePartsRef.current = [];
+      crossPageAlternativesRef.current = [];
+      crossPageDraftRef.current = null;
+      crossPageDraftBlobRef.current = null;
+      crossPageInteractionRef.current = null;
+      crossPageDrawingRef.current = false;
+      setCrossPageMode(false);
+      setCrossPageDraft(null);
+      setCrossPagePartCount(0);
+
+      await Promise.all([
+        refreshSaved(file.name),
+        refreshContexts(file.name)
+      ]);
+      setStatus(`PDF cargado: ${loadedPdf.numPages} página(s). Todo se guarda localmente en este navegador.`);
+    } catch (error) {
+      console.error(error);
+      setStatus("No se pudo abrir el PDF.");
+    }
+  }
+
+  useEffect(() => {
+    if (!pdf) return;
+
+    let cancelled = false;
+
+    async function renderPage() {
+      const page = await pdf.getPage(pageNumber);
+      const baseViewport = page.getViewport({ scale: 1 });
+      const maxWidth = Math.min(window.innerWidth - 90, 980);
+      const scale = Math.max(0.6, Math.min(1.7, maxWidth / baseViewport.width));
+      const viewport = page.getViewport({ scale });
+
+      const canvas = canvasRef.current;
+      const context = canvas.getContext("2d");
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+
+      const overlay = overlayRef.current;
+      overlay.width = canvas.width;
+      overlay.height = canvas.height;
+
+      await page.render({ canvasContext: context, viewport }).promise;
+
+      const textContent = await page.getTextContent();
+      const mappedItems = textContent.items
+        .filter((item) => normalizePdfText(item.str))
+        .map((item) => {
+          const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+          const height = Math.max(8, Math.hypot(tx[2], tx[3]));
+          const width = Math.max(2, Number(item.width || 0) * scale);
+          const x = tx[4];
+          const top = tx[5] - height;
+          return {
+            text: normalizePdfText(item.str),
+            x,
+            top,
+            width,
+            height,
+            right: x + width,
+            bottom: top + height
+          };
+        });
+
+      const lines = groupTextItemsIntoLines(mappedItems);
+      const detections = buildPageDetections(
+        lines,
+        mappedItems,
+        canvas.width,
+        canvas.height
+      );
+
+      if (!cancelled) {
+        setCrop(null);
+        cropRef.current = null;
+
+        if (!crossPageModeRef.current) {
+          replacePreview(null);
+          setDetectedAlternatives([]);
+        } else {
+          setDetectedAlternatives(
+            crossPageAlternativesRef.current || []
+          );
+        }
+
+        setPageHasText(lines.length > 0);
+        setPageTextItems(mappedItems);
+        setPageDetections(detections);
+        setPageDetectionsPage(pageNumber);
+        setHasSuggestedCrop(false);
+        setCropAdjusted(false);
+        suggestedCropRef.current = null;
+        cropInteractionRef.current = null;
+
+        continuationBlocksRef.current = [];
+        continuationDraftRef.current = null;
+        continuationInteractionRef.current = null;
+        continuationDrawingRef.current = false;
+        addingContinuationRef.current = false;
+        setContinuationBlocks([]);
+        setContinuationDraft(null);
+        setAddingContinuation(false);
+
+        crossPageDraftRef.current = null;
+        crossPageDraftBlobRef.current = null;
+        crossPageInteractionRef.current = null;
+        crossPageDrawingRef.current = false;
+        setCrossPageDraft(null);
+
+        redrawOverlay(null);
+
+        if (crossPageModeRef.current) {
+          setStatus(
+            `Continuación de la pregunta ${questionNumber || ""}: selecciona únicamente la parte que continúa en la página ${pageNumber}.`
+          );
+          return;
+        }
+
+        if (detections.length) {
+          setStatus(
+            `${detections.length} pregunta(s) detectada(s) automáticamente en la página ${pageNumber}.`
+          );
+        } else if (lines.length) {
+          setStatus(
+            `No encontré encabezados de pregunta en la página ${pageNumber}. Puede ser una lectura.`
+          );
+        } else {
+          setStatus(
+            `Esta página no contiene texto seleccionable. Más adelante activaremos OCR gratuito para este caso.`
+          );
+        }
+      }
+    }
+
+    renderPage();
+    return () => { cancelled = true; };
+  }, [pdf, pageNumber]);
+
+  useEffect(() => {
+    if (!pendingExamJump) return;
+    if (pageNumber !== pendingExamJump.pageNumber) return;
+    if (pageDetectionsPage !== pendingExamJump.pageNumber) return;
+
+    const match = pageDetections.find(
+      (detection) =>
+        String(detection.number) === String(pendingExamJump.number)
+    );
+
+    setPendingExamJump(null);
+
+    if (!match) {
+      setStatus(
+        `Abrí la página ${pendingExamJump.pageNumber}, pero esa pregunta necesita revisión manual.`
+      );
+      return;
+    }
+
+    applyDetectedQuestion(match);
+  }, [pendingExamJump, pageNumber, pageDetectionsPage, pageDetections]);
+
+
+  function mergeAlternativesFromCrops(
+    primaryRectangle,
+    blocks = continuationBlocksRef.current,
+    draftRectangle = null
+  ) {
+    if (interactionMode !== "question" || !primaryRectangle) return [];
+
+    const rectangles = [
+      primaryRectangle,
+      ...(blocks || []).map((block) => block.crop),
+      ...(draftRectangle ? [draftRectangle] : [])
+    ].filter(Boolean);
+
+    const byLetter = new Map();
+
+    rectangles.forEach((rectangle) => {
+      extractAlternativesInsideCrop(pageTextItems, rectangle).forEach((alt) => {
+        // El primer valor fiable gana. Un bloque de continuación solo completa
+        // letras que faltaban en el bloque principal.
+        if (!byLetter.has(alt.letter)) {
+          byLetter.set(alt.letter, alt);
+        }
+      });
+    });
+
+    return [...byLetter.values()].sort((a, b) =>
+      a.letter.localeCompare(b.letter)
+    );
+  }
+
+  function refreshAlternativesForCrop(rectangle) {
+    if (interactionMode !== "question" || !rectangle) return [];
+    const alternatives = mergeAlternativesFromCrops(rectangle);
+    setDetectedAlternatives(alternatives);
+    return alternatives;
+  }
+
+
+  function getPointerPosition(event) {
+    const canvas = overlayRef.current;
+    const rect = canvas.getBoundingClientRect();
+    const touch =
+      event.touches?.[0] ||
+      event.changedTouches?.[0];
+
+    const clientX = touch ? touch.clientX : event.clientX;
+    const clientY = touch ? touch.clientY : event.clientY;
+
+    return {
+      x:
+        (clientX - rect.left) *
+        (canvas.width / rect.width),
+      y:
+        (clientY - rect.top) *
+        (canvas.height / rect.height)
+    };
+  }
+
+  function clamp(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function getCropHandles(rectangle) {
+    if (!rectangle) return [];
+
+    const left = rectangle.x;
+    const top = rectangle.y;
+    const right = rectangle.x + rectangle.width;
+    const bottom = rectangle.y + rectangle.height;
+    const midX = left + rectangle.width / 2;
+    const midY = top + rectangle.height / 2;
+
+    return [
+      { id: "nw", x: left, y: top, cursor: "nwse-resize" },
+      { id: "n", x: midX, y: top, cursor: "ns-resize" },
+      { id: "ne", x: right, y: top, cursor: "nesw-resize" },
+      { id: "e", x: right, y: midY, cursor: "ew-resize" },
+      { id: "se", x: right, y: bottom, cursor: "nwse-resize" },
+      { id: "s", x: midX, y: bottom, cursor: "ns-resize" },
+      { id: "sw", x: left, y: bottom, cursor: "nesw-resize" },
+      { id: "w", x: left, y: midY, cursor: "ew-resize" }
+    ];
+  }
+
+  function hitTestCrop(point) {
+    const rectangle = cropRef.current;
+    if (!rectangle) return { type: "draw", cursor: "crosshair" };
+
+    const overlay = overlayRef.current;
+    const displayRect = overlay.getBoundingClientRect();
+    const visualScale =
+      displayRect.width > 0
+        ? overlay.width / displayRect.width
+        : 1;
+
+    const hitRadius = 13 * visualScale;
+
+    for (const handle of getCropHandles(rectangle)) {
+      if (
+        Math.abs(point.x - handle.x) <= hitRadius &&
+        Math.abs(point.y - handle.y) <= hitRadius
+      ) {
+        return {
+          type: "resize",
+          handle: handle.id,
+          cursor: handle.cursor
+        };
+      }
+    }
+
+    const inside =
+      point.x >= rectangle.x &&
+      point.x <= rectangle.x + rectangle.width &&
+      point.y >= rectangle.y &&
+      point.y <= rectangle.y + rectangle.height;
+
+    if (inside) return { type: "move", cursor: "move" };
+
+    return { type: "draw", cursor: "crosshair" };
+  }
+
+  function hitTestContinuation(point) {
+    const rectangle = continuationDraftRef.current;
+    if (!rectangle) return { type: "draw", cursor: "crosshair" };
+
+    const overlay = overlayRef.current;
+    const displayRect = overlay.getBoundingClientRect();
+    const visualScale =
+      displayRect.width > 0
+        ? overlay.width / displayRect.width
+        : 1;
+
+    const hitRadius = 13 * visualScale;
+
+    for (const handle of getCropHandles(rectangle)) {
+      if (
+        Math.abs(point.x - handle.x) <= hitRadius &&
+        Math.abs(point.y - handle.y) <= hitRadius
+      ) {
+        return {
+          type: "resize",
+          handle: handle.id,
+          cursor: handle.cursor
+        };
+      }
+    }
+
+    const inside =
+      point.x >= rectangle.x &&
+      point.x <= rectangle.x + rectangle.width &&
+      point.y >= rectangle.y &&
+      point.y <= rectangle.y + rectangle.height;
+
+    if (inside) return { type: "move", cursor: "move" };
+    return { type: "draw", cursor: "crosshair" };
+  }
+
+  function setOverlayCursor(point) {
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+
+    const hit = hitTestCrop(point);
+    overlay.style.cursor = hit.cursor || "crosshair";
+  }
+
+  function beginCrop(event) {
+    if (!pdf) return;
+    event.preventDefault();
+
+    const point = getPointerPosition(event);
+    const currentCrop = cropRef.current;
+    const hit = hitTestCrop(point);
+
+    startPointRef.current = point;
+    setIsDrawing(true);
+
+    if (
+      currentCrop &&
+      (hit.type === "move" || hit.type === "resize")
+    ) {
+      cropInteractionRef.current = {
+        type: hit.type,
+        handle: hit.handle || null,
+        startPoint: point,
+        startCrop: { ...currentCrop }
+      };
+      return;
+    }
+
+    const initial = {
+      x: point.x,
+      y: point.y,
+      width: 0,
+      height: 0
+    };
+
+    cropInteractionRef.current = {
+      type: "draw",
+      startPoint: point,
+      startCrop: initial
+    };
+
+    suggestedCropRef.current = null;
+    setHasSuggestedCrop(false);
+    setCropAdjusted(false);
+
+    // Un nuevo recorte principal inicia una pregunta nueva.
+    continuationBlocksRef.current = [];
+    continuationDraftRef.current = null;
+    addingContinuationRef.current = false;
+    setContinuationBlocks([]);
+    setContinuationDraft(null);
+    setAddingContinuation(false);
+
+    cropRef.current = initial;
+    setCrop(initial);
+    setDetectedAlternatives([]);
+    replacePreview(null);
+    redrawOverlay(initial);
+  }
+
+  function resizeCropFromHandle(startCrop, handle, dx, dy) {
+    const overlay = overlayRef.current;
+    const minSize = 28;
+
+    let left = startCrop.x;
+    let top = startCrop.y;
+    let right = startCrop.x + startCrop.width;
+    let bottom = startCrop.y + startCrop.height;
+
+    if (handle.includes("w")) left += dx;
+    if (handle.includes("e")) right += dx;
+    if (handle.includes("n")) top += dy;
+    if (handle.includes("s")) bottom += dy;
+
+    if (right - left < minSize) {
+      if (handle.includes("w")) left = right - minSize;
+      else right = left + minSize;
+    }
+
+    if (bottom - top < minSize) {
+      if (handle.includes("n")) top = bottom - minSize;
+      else bottom = top + minSize;
+    }
+
+    left = clamp(left, 0, overlay.width - minSize);
+    top = clamp(top, 0, overlay.height - minSize);
+    right = clamp(right, left + minSize, overlay.width);
+    bottom = clamp(bottom, top + minSize, overlay.height);
+
+    return {
+      x: left,
+      y: top,
+      width: right - left,
+      height: bottom - top
+    };
+  }
+
+  function moveCrop(event) {
+    const point = getPointerPosition(event);
+
+    if (!isDrawing || !cropInteractionRef.current) {
+      setOverlayCursor(point);
+      return;
+    }
+
+    event.preventDefault();
+
+    const interaction = cropInteractionRef.current;
+    const start = interaction.startPoint;
+    const dx = point.x - start.x;
+    const dy = point.y - start.y;
+    let nextCrop;
+
+    if (interaction.type === "draw") {
+      nextCrop = {
+        x: Math.min(start.x, point.x),
+        y: Math.min(start.y, point.y),
+        width: Math.abs(point.x - start.x),
+        height: Math.abs(point.y - start.y)
+      };
+    } else if (interaction.type === "move") {
+      const overlay = overlayRef.current;
+      const original = interaction.startCrop;
+
+      nextCrop = {
+        ...original,
+        x: clamp(
+          original.x + dx,
+          0,
+          overlay.width - original.width
+        ),
+        y: clamp(
+          original.y + dy,
+          0,
+          overlay.height - original.height
+        )
+      };
+    } else {
+      nextCrop = resizeCropFromHandle(
+        interaction.startCrop,
+        interaction.handle,
+        dx,
+        dy
+      );
+    }
+
+    cropRef.current = nextCrop;
+    setCrop(nextCrop);
+
+    if (interaction.type !== "draw") {
+      setCropAdjusted(true);
+    }
+
+    redrawOverlay(nextCrop);
+    showLivePreview(nextCrop);
+    setOverlayCursor(point);
+  }
+
+  async function endCrop(event) {
+    if (!isDrawing) return;
+
+    event.preventDefault();
+    setIsDrawing(false);
+
+    const interaction = cropInteractionRef.current;
+    cropInteractionRef.current = null;
+
+    const currentCrop = cropRef.current;
+
+    if (
+      !currentCrop ||
+      currentCrop.width < 10 ||
+      currentCrop.height < 10
+    ) {
+      setCrop(null);
+      cropRef.current = null;
+      redrawOverlay(null);
+      setStatus(
+        "El recorte fue demasiado pequeño. Inténtalo nuevamente."
+      );
+      return;
+    }
+
+    const localAlternatives =
+      await finalizeLivePreview(currentCrop) ||
+      refreshAlternativesForCrop(currentCrop);
+
+    const altMessage = interactionMode === "question"
+      ? ` · ${localAlternatives.length} alternativa(s) dentro del recorte`
+      : "";
+
+    if (
+      interaction?.type === "move" ||
+      interaction?.type === "resize"
+    ) {
+      setStatus(
+        `Recorte ajustado${altMessage}. La vista previa se actualizó automáticamente.`
+      );
+    } else {
+      setStatus(
+        `Área seleccionada${altMessage}. La vista previa ya está actualizada; puedes moverla o redimensionarla desde las barritas doradas.`
+      );
+    }
+  }
+
+  function drawHandle(ctx, handle, visualScale) {
+    const isMiddle = ["n", "e", "s", "w"].includes(handle.id);
+    const longSide = 22 * visualScale;
+    const shortSide = 7 * visualScale;
+    const cornerSize = 10 * visualScale;
+
+    let width = cornerSize;
+    let height = cornerSize;
+
+    if (isMiddle) {
+      if (handle.id === "n" || handle.id === "s") {
+        width = longSide;
+        height = shortSide;
+      } else {
+        width = shortSide;
+        height = longSide;
+      }
+    }
+
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#f2b91f";
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = Math.max(1.2, 1.5 * visualScale);
+
+    ctx.beginPath();
+
+    if (typeof ctx.roundRect === "function") {
+      ctx.roundRect(
+        handle.x - width / 2,
+        handle.y - height / 2,
+        width,
+        height,
+        Math.min(4 * visualScale, shortSide / 2)
+      );
+    } else {
+      ctx.rect(
+        handle.x - width / 2,
+        handle.y - height / 2,
+        width,
+        height
+      );
+    }
+
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function redrawOverlay(rectangle) {
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+
+    const ctx = overlay.getContext("2d");
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+    if (!rectangle) {
+      overlay.style.cursor = "crosshair";
+      return;
+    }
+
+    const displayRect = overlay.getBoundingClientRect();
+    const visualScale =
+      displayRect.width > 0
+        ? overlay.width / displayRect.width
+        : 1;
+
+    const confirmedExtras = continuationBlocksRef.current || [];
+    const draft = continuationDraftRef.current;
+
+    ctx.save();
+    ctx.fillStyle = addingContinuationRef.current
+      ? "rgba(7, 20, 38, 0.18)"
+      : "rgba(7, 20, 38, 0.32)";
+    ctx.fillRect(0, 0, overlay.width, overlay.height);
+
+    // Mantener visibles todos los bloques que forman la misma pregunta.
+    [rectangle, ...confirmedExtras.map((block) => block.crop), draft]
+      .filter(Boolean)
+      .forEach((rect) => {
+        ctx.clearRect(rect.x, rect.y, rect.width, rect.height);
+      });
+
+    // Recorte principal: exactamente el mismo color y estilo que ya funcionaba.
+    ctx.strokeStyle = "#e3ad21";
+    ctx.lineWidth = Math.max(2, 2.5 * visualScale);
+    ctx.setLineDash([8 * visualScale, 6 * visualScale]);
+    ctx.strokeRect(
+      rectangle.x,
+      rectangle.y,
+      rectangle.width,
+      rectangle.height
+    );
+
+    // Bloques confirmados: azul discreto para no confundirlos con el principal.
+    confirmedExtras.forEach((block) => {
+      ctx.strokeStyle = "#2d7fbd";
+      ctx.setLineDash([6 * visualScale, 5 * visualScale]);
+      ctx.strokeRect(
+        block.crop.x,
+        block.crop.y,
+        block.crop.width,
+        block.crop.height
+      );
+    });
+
+    // Bloque que se está preparando.
+    if (draft) {
+      ctx.strokeStyle = "#1aa6a3";
+      ctx.setLineDash([7 * visualScale, 5 * visualScale]);
+      ctx.strokeRect(draft.x, draft.y, draft.width, draft.height);
+    }
+
+    ctx.restore();
+
+    if (addingContinuationRef.current && draft) {
+      getCropHandles(draft).forEach((handle) =>
+        drawHandle(ctx, handle, visualScale)
+      );
+    } else {
+      getCropHandles(rectangle).forEach((handle) =>
+        drawHandle(ctx, handle, visualScale)
+      );
+    }
+  }
+
+  async function resetSuggestedCrop() {
+    if (!suggestedCropRef.current) return;
+
+    const rectangle = {
+      ...suggestedCropRef.current
+    };
+
+    cropRef.current = rectangle;
+    setCrop(rectangle);
+    setCropAdjusted(false);
+    refreshAlternativesForCrop(rectangle);
+    replacePreview(null);
+    redrawOverlay(rectangle);
+
+    try {
+      const blob = continuationBlocksRef.current.length > 0
+        ? await createCombinedCropBlob(
+            rectangle,
+            continuationBlocksRef.current
+          )
+        : await createCropBlob(rectangle);
+      if (blob) replacePreview(blob);
+    } catch (error) {
+      console.error(error);
+    }
+
+    setStatus(
+      "Se restauró el recorte automático sugerido."
+    );
+  }
+
+  function canvasToBlob(canvas, type = "image/png", quality = 1) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (!blob) reject(new Error("No se pudo generar la imagen."));
+        else resolve(blob);
+      }, type, quality);
+    });
+  }
+
+  async function renderPdfPageToBlob(targetPageNumber) {
+    const page = await pdf.getPage(targetPageNumber);
+    const viewport = page.getViewport({ scale: 1.6 });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.floor(viewport.width);
+    canvas.height = Math.floor(viewport.height);
+
+    await page.render({
+      canvasContext: canvas.getContext("2d"),
+      viewport
+    }).promise;
+
+    return canvasToBlob(canvas, "image/webp", 0.92);
+  }
+
+  function createCropCanvas(rectangle = cropRef.current) {
+    if (!rectangle || !canvasRef.current) return null;
+
+    const source = canvasRef.current;
+    const output = document.createElement("canvas");
+
+    const x = Math.max(0, Math.floor(rectangle.x));
+    const y = Math.max(0, Math.floor(rectangle.y));
+    const width = Math.min(
+      source.width - x,
+      Math.max(1, Math.floor(rectangle.width))
+    );
+    const height = Math.min(
+      source.height - y,
+      Math.max(1, Math.floor(rectangle.height))
+    );
+
+    if (width <= 1 || height <= 1) return null;
+
+    output.width = width;
+    output.height = height;
+
+    const ctx = output.getContext("2d");
+    ctx.drawImage(
+      source,
+      x,
+      y,
+      width,
+      height,
+      0,
+      0,
+      width,
+      height
+    );
+
+    return output;
+  }
+
+  async function createCropBlob(rectangle = cropRef.current) {
+    const output = createCropCanvas(rectangle);
+    if (!output) return null;
+    return canvasToBlob(output, "image/png", 1);
+  }
+
+  function createCombinedCropCanvas(
+    primaryRectangle = cropRef.current,
+    blocks = continuationBlocksRef.current,
+    draftRectangle = null
+  ) {
+    if (!primaryRectangle) return null;
+
+    const rectangles = [
+      primaryRectangle,
+      ...(blocks || []).map((block) => block.crop),
+      ...(draftRectangle ? [draftRectangle] : [])
+    ].filter(Boolean);
+
+    // Importante: una pregunta normal sigue generándose exactamente igual.
+    if (rectangles.length === 1) {
+      return createCropCanvas(primaryRectangle);
+    }
+
+    const pieces = rectangles
+      .map((rectangle) => createCropCanvas(rectangle))
+      .filter(Boolean);
+
+    if (!pieces.length) return null;
+
+    const padding = 12;
+    const gap = 12;
+    const width = Math.max(...pieces.map((piece) => piece.width)) + padding * 2;
+    const height =
+      pieces.reduce((sum, piece) => sum + piece.height, 0) +
+      gap * (pieces.length - 1) +
+      padding * 2;
+
+    const output = document.createElement("canvas");
+    output.width = width;
+    output.height = height;
+
+    const ctx = output.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, width, height);
+
+    let y = padding;
+    pieces.forEach((piece) => {
+      ctx.drawImage(piece, padding, y);
+      y += piece.height + gap;
+    });
+
+    return output;
+  }
+
+  async function createCombinedCropBlob(
+    primaryRectangle = cropRef.current,
+    blocks = continuationBlocksRef.current,
+    draftRectangle = null
+  ) {
+    const output = createCombinedCropCanvas(
+      primaryRectangle,
+      blocks,
+      draftRectangle
+    );
+    if (!output) return null;
+    return canvasToBlob(output, "image/png", 1);
+  }
+
+  async function combineImageBlobsVertically(blobs) {
+    const validBlobs = (blobs || []).filter(Boolean);
+    if (!validBlobs.length) return null;
+    if (validBlobs.length === 1) return validBlobs[0];
+
+    const bitmaps = await Promise.all(
+      validBlobs.map((blob) => createImageBitmap(blob))
+    );
+
+    try {
+      const padding = 12;
+      const gap = 12;
+      const width =
+        Math.max(...bitmaps.map((bitmap) => bitmap.width)) +
+        padding * 2;
+      const height =
+        bitmaps.reduce((sum, bitmap) => sum + bitmap.height, 0) +
+        gap * (bitmaps.length - 1) +
+        padding * 2;
+
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, width, height);
+
+      let y = padding;
+      bitmaps.forEach((bitmap) => {
+        ctx.drawImage(bitmap, padding, y);
+        y += bitmap.height + gap;
+      });
+
+      return await canvasToBlob(canvas, "image/png", 1);
+    } finally {
+      bitmaps.forEach((bitmap) => bitmap.close?.());
+    }
+  }
+
+  function mergeAlternativeLists(...lists) {
+    const byLetter = new Map();
+
+    lists.flat().filter(Boolean).forEach((alternative) => {
+      if (!alternative?.letter) return;
+      if (!byLetter.has(alternative.letter)) {
+        byLetter.set(alternative.letter, alternative);
+      }
+    });
+
+    return [...byLetter.values()].sort((a, b) =>
+      a.letter.localeCompare(b.letter)
+    );
+  }
+
+  function showLivePreview(rectangle) {
+    if (!rectangle || rectangle.width < 10 || rectangle.height < 10) return;
+
+    const now = performance.now();
+
+    // Aproximadamente 15-18 actualizaciones por segundo: suficientemente
+    // fluido para mover las barritas sin castigar demasiado al navegador.
+    if (now - livePreviewLastAtRef.current < 60) return;
+    livePreviewLastAtRef.current = now;
+
+    const output =
+      continuationBlocksRef.current.length > 0
+        ? createCombinedCropCanvas(
+            rectangle,
+            continuationBlocksRef.current
+          )
+        : createCropCanvas(rectangle);
+    if (!output) return;
+
+    // Si había un ObjectURL final, se libera antes de mostrar el frame vivo.
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = "";
+    }
+
+    // JPEG ligero para la vista dinámica. El guardado final sigue siendo PNG.
+    setPreviewUrl(output.toDataURL("image/jpeg", 0.82));
+    setPreviewBlob(null);
+
+    if (interactionMode === "question") {
+      refreshAlternativesForCrop(rectangle);
+    }
+  }
+
+  async function finalizeLivePreview(rectangle) {
+    if (!rectangle || rectangle.width < 10 || rectangle.height < 10) return;
+
+    const sequence = ++livePreviewSequenceRef.current;
+
+    const alternatives =
+      interactionMode === "question"
+        ? refreshAlternativesForCrop(rectangle)
+        : [];
+
+    const blob =
+      continuationBlocksRef.current.length > 0
+        ? await createCombinedCropBlob(
+            rectangle,
+            continuationBlocksRef.current
+          )
+        : await createCropBlob(rectangle);
+
+    // Evita que una conversión antigua reemplace a una selección más reciente.
+    if (sequence !== livePreviewSequenceRef.current || !blob) return;
+
+    replacePreview(blob);
+    return alternatives;
+  }
+
+  function redrawCrossPageOverlay(rectangle) {
+    const overlay = overlayRef.current;
+    if (!overlay) return;
+
+    const ctx = overlay.getContext("2d");
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+    if (!rectangle) {
+      overlay.style.cursor = "crosshair";
+      return;
+    }
+
+    const displayRect = overlay.getBoundingClientRect();
+    const visualScale =
+      displayRect.width > 0
+        ? overlay.width / displayRect.width
+        : 1;
+
+    ctx.save();
+    ctx.fillStyle = "rgba(7, 20, 38, 0.24)";
+    ctx.fillRect(0, 0, overlay.width, overlay.height);
+
+    ctx.clearRect(
+      rectangle.x,
+      rectangle.y,
+      rectangle.width,
+      rectangle.height
+    );
+
+    ctx.strokeStyle = "#2d7fbd";
+    ctx.lineWidth = Math.max(2, 2.5 * visualScale);
+    ctx.setLineDash([8 * visualScale, 6 * visualScale]);
+    ctx.strokeRect(
+      rectangle.x,
+      rectangle.y,
+      rectangle.width,
+      rectangle.height
+    );
+    ctx.restore();
+
+    getCropHandles(rectangle).forEach((handle) =>
+      drawHandle(ctx, handle, visualScale)
+    );
+  }
+
+  function hitTestCrossPage(point) {
+    const rectangle = crossPageDraftRef.current;
+    if (!rectangle) return { type: "draw", cursor: "crosshair" };
+
+    const overlay = overlayRef.current;
+    const displayRect = overlay.getBoundingClientRect();
+    const visualScale =
+      displayRect.width > 0
+        ? overlay.width / displayRect.width
+        : 1;
+
+    const hitRadius = 13 * visualScale;
+
+    for (const handle of getCropHandles(rectangle)) {
+      if (
+        Math.abs(point.x - handle.x) <= hitRadius &&
+        Math.abs(point.y - handle.y) <= hitRadius
+      ) {
+        return {
+          type: "resize",
+          handle: handle.id,
+          cursor: handle.cursor
+        };
+      }
+    }
+
+    const inside =
+      point.x >= rectangle.x &&
+      point.x <= rectangle.x + rectangle.width &&
+      point.y >= rectangle.y &&
+      point.y <= rectangle.y + rectangle.height;
+
+    if (inside) return { type: "move", cursor: "move" };
+    return { type: "draw", cursor: "crosshair" };
+  }
+
+  function beginCrossPageCrop(event) {
+    if (!pdf || !crossPageModeRef.current) return;
+    event.preventDefault();
+
+    const point = getPointerPosition(event);
+    const current = crossPageDraftRef.current;
+    const hit = hitTestCrossPage(point);
+
+    crossPageDrawingRef.current = true;
+
+    if (current && (hit.type === "move" || hit.type === "resize")) {
+      crossPageInteractionRef.current = {
+        type: hit.type,
+        handle: hit.handle || null,
+        startPoint: point,
+        startCrop: { ...current }
+      };
+      return;
+    }
+
+    const initial = {
+      x: point.x,
+      y: point.y,
+      width: 0,
+      height: 0
+    };
+
+    crossPageInteractionRef.current = {
+      type: "draw",
+      startPoint: point,
+      startCrop: initial
+    };
+
+    crossPageDraftRef.current = initial;
+    setCrossPageDraft(initial);
+    redrawCrossPageOverlay(initial);
+  }
+
+  async function updateCrossPagePreview(rectangle, final = false) {
+    if (!rectangle || rectangle.width < 10 || rectangle.height < 10) {
+      return;
+    }
+
+    const sequence = ++crossPagePreviewSequenceRef.current;
+    const currentBlob = await createCropBlob(rectangle);
+    if (!currentBlob) return;
+
+    const combinedBlob = await combineImageBlobsVertically([
+      ...crossPagePartsRef.current.map((part) => part.imageBlob),
+      currentBlob
+    ]);
+
+    if (
+      sequence !== crossPagePreviewSequenceRef.current ||
+      !combinedBlob
+    ) {
+      return;
+    }
+
+    replacePreview(combinedBlob);
+
+    const currentAlternatives = extractAlternativesInsideCrop(
+      pageTextItems,
+      rectangle
+    );
+
+    setDetectedAlternatives(
+      mergeAlternativeLists(
+        crossPageAlternativesRef.current,
+        currentAlternatives
+      )
+    );
+
+    if (final) {
+      crossPageDraftBlobRef.current = currentBlob;
+    }
+  }
+
+  function moveCrossPageCrop(event) {
+    const point = getPointerPosition(event);
+
+    if (!crossPageDrawingRef.current || !crossPageInteractionRef.current) {
+      const overlay = overlayRef.current;
+      if (overlay) {
+        overlay.style.cursor =
+          hitTestCrossPage(point).cursor || "crosshair";
+      }
+      return;
+    }
+
+    event.preventDefault();
+
+    const interaction = crossPageInteractionRef.current;
+    const start = interaction.startPoint;
+    const dx = point.x - start.x;
+    const dy = point.y - start.y;
+    let nextCrop;
+
+    if (interaction.type === "draw") {
+      nextCrop = {
+        x: Math.min(start.x, point.x),
+        y: Math.min(start.y, point.y),
+        width: Math.abs(point.x - start.x),
+        height: Math.abs(point.y - start.y)
+      };
+    } else if (interaction.type === "move") {
+      const overlay = overlayRef.current;
+      const original = interaction.startCrop;
+
+      nextCrop = {
+        ...original,
+        x: clamp(
+          original.x + dx,
+          0,
+          overlay.width - original.width
+        ),
+        y: clamp(
+          original.y + dy,
+          0,
+          overlay.height - original.height
+        )
+      };
+    } else {
+      nextCrop = resizeCropFromHandle(
+        interaction.startCrop,
+        interaction.handle,
+        dx,
+        dy
+      );
+    }
+
+    crossPageDraftRef.current = nextCrop;
+    setCrossPageDraft(nextCrop);
+    redrawCrossPageOverlay(nextCrop);
+    updateCrossPagePreview(nextCrop, false);
+  }
+
+  async function endCrossPageCrop(event) {
+    if (!crossPageDrawingRef.current) return;
+
+    event.preventDefault();
+    crossPageDrawingRef.current = false;
+    crossPageInteractionRef.current = null;
+
+    const draft = crossPageDraftRef.current;
+
+    if (!draft || draft.width < 10 || draft.height < 10) {
+      crossPageDraftRef.current = null;
+      crossPageDraftBlobRef.current = null;
+      setCrossPageDraft(null);
+      redrawCrossPageOverlay(null);
+      setStatus("La continuación fue demasiado pequeña.");
+      return;
+    }
+
+    await updateCrossPagePreview(draft, true);
+
+    setStatus(
+      `Continuación de la página ${pageNumber} lista. Ajusta las barritas si hace falta y luego confírmala.`
+    );
+  }
+
+  async function startNextPageContinuation() {
+    if (!previewBlob || !pdf) {
+      setStatus("Primero deja lista la parte actual de la pregunta.");
+      return;
+    }
+
+    if (pageNumber >= pdf.numPages) {
+      setStatus("No existe una página siguiente en este PDF.");
+      return;
+    }
+
+    if (!crossPageModeRef.current) {
+      crossPageOriginRef.current = {
+        pageNumber,
+        crop: cropRef.current ? { ...cropRef.current } : null,
+        samePageBlocks: continuationBlocksRef.current.map((block) => ({
+          crop: { ...block.crop }
+        }))
+      };
+
+      crossPagePartsRef.current = [
+        {
+          pageNumber,
+          imageBlob: previewBlob,
+          crop: cropRef.current ? { ...cropRef.current } : null,
+          type: "base"
+        }
+      ];
+
+      crossPageAlternativesRef.current = [
+        ...detectedAlternatives
+      ];
+
+      crossPageModeRef.current = true;
+      setCrossPageMode(true);
+      setCrossPagePartCount(1);
+    }
+
+    crossPageDraftRef.current = null;
+    crossPageDraftBlobRef.current = null;
+    setCrossPageDraft(null);
+
+    setPageNumber((current) => current + 1);
+  }
+
+  async function confirmCrossPagePart() {
+    const draft = crossPageDraftRef.current;
+    const draftBlob =
+      crossPageDraftBlobRef.current ||
+      (draft ? await createCropBlob(draft) : null);
+
+    if (!draft || !draftBlob) return;
+
+    const currentAlternatives = extractAlternativesInsideCrop(
+      pageTextItems,
+      draft
+    );
+
+    crossPagePartsRef.current = [
+      ...crossPagePartsRef.current,
+      {
+        pageNumber,
+        imageBlob: draftBlob,
+        crop: { ...draft },
+        type: "continuation"
+      }
+    ];
+
+    crossPageAlternativesRef.current = mergeAlternativeLists(
+      crossPageAlternativesRef.current,
+      currentAlternatives
+    );
+
+    setDetectedAlternatives(crossPageAlternativesRef.current);
+    setCrossPagePartCount(crossPagePartsRef.current.length);
+
+    const combinedBlob = await combineImageBlobsVertically(
+      crossPagePartsRef.current.map((part) => part.imageBlob)
+    );
+
+    if (combinedBlob) replacePreview(combinedBlob);
+
+    crossPageDraftRef.current = null;
+    crossPageDraftBlobRef.current = null;
+    setCrossPageDraft(null);
+    redrawCrossPageOverlay(null);
+
+    setStatus(
+      `Página ${pageNumber} añadida a la misma pregunta. Ya puedes aprobarla o continuar otra página.`
+    );
+  }
+
+  function cancelCrossPageContinuation() {
+    crossPageModeRef.current = false;
+    crossPageOriginRef.current = null;
+    crossPagePartsRef.current = [];
+    crossPageAlternativesRef.current = [];
+    crossPageDraftRef.current = null;
+    crossPageDraftBlobRef.current = null;
+    crossPageInteractionRef.current = null;
+    crossPageDrawingRef.current = false;
+
+    setCrossPageMode(false);
+    setCrossPageDraft(null);
+    setCrossPagePartCount(0);
+
+    replacePreview(null);
+    setDetectedAlternatives([]);
+    redrawOverlay(null);
+
+    setStatus(
+      "Se canceló la continuación entre páginas. Selecciona la pregunta nuevamente."
+    );
+  }
+
+  function beginContinuationCrop(event) {
+    if (!pdf || !cropRef.current) return;
+    event.preventDefault();
+
+    const point = getPointerPosition(event);
+    const current = continuationDraftRef.current;
+    const hit = hitTestContinuation(point);
+
+    continuationDrawingRef.current = true;
+
+    if (current && (hit.type === "move" || hit.type === "resize")) {
+      continuationInteractionRef.current = {
+        type: hit.type,
+        handle: hit.handle || null,
+        startPoint: point,
+        startCrop: { ...current }
+      };
+      return;
+    }
+
+    const initial = {
+      x: point.x,
+      y: point.y,
+      width: 0,
+      height: 0
+    };
+
+    continuationInteractionRef.current = {
+      type: "draw",
+      startPoint: point,
+      startCrop: initial
+    };
+
+    continuationDraftRef.current = initial;
+    setContinuationDraft(initial);
+    redrawOverlay(cropRef.current);
+  }
+
+  function moveContinuationCrop(event) {
+    const point = getPointerPosition(event);
+
+    if (!continuationDrawingRef.current || !continuationInteractionRef.current) {
+      const overlay = overlayRef.current;
+      if (overlay) {
+        const hit = hitTestContinuation(point);
+        overlay.style.cursor = hit.cursor || "crosshair";
+      }
+      return;
+    }
+
+    event.preventDefault();
+
+    const interaction = continuationInteractionRef.current;
+    const start = interaction.startPoint;
+    const dx = point.x - start.x;
+    const dy = point.y - start.y;
+    let nextCrop;
+
+    if (interaction.type === "draw") {
+      nextCrop = {
+        x: Math.min(start.x, point.x),
+        y: Math.min(start.y, point.y),
+        width: Math.abs(point.x - start.x),
+        height: Math.abs(point.y - start.y)
+      };
+    } else if (interaction.type === "move") {
+      const overlay = overlayRef.current;
+      const original = interaction.startCrop;
+
+      nextCrop = {
+        ...original,
+        x: clamp(
+          original.x + dx,
+          0,
+          overlay.width - original.width
+        ),
+        y: clamp(
+          original.y + dy,
+          0,
+          overlay.height - original.height
+        )
+      };
+    } else {
+      nextCrop = resizeCropFromHandle(
+        interaction.startCrop,
+        interaction.handle,
+        dx,
+        dy
+      );
+    }
+
+    continuationDraftRef.current = nextCrop;
+    setContinuationDraft(nextCrop);
+    redrawOverlay(cropRef.current);
+
+    const output = createCombinedCropCanvas(
+      cropRef.current,
+      continuationBlocksRef.current,
+      nextCrop
+    );
+
+    if (output) {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = "";
+      }
+      setPreviewUrl(output.toDataURL("image/jpeg", 0.82));
+      setPreviewBlob(null);
+    }
+
+    const alternatives = mergeAlternativesFromCrops(
+      cropRef.current,
+      continuationBlocksRef.current,
+      nextCrop
+    );
+    setDetectedAlternatives(alternatives);
+  }
+
+  async function endContinuationCrop(event) {
+    if (!continuationDrawingRef.current) return;
+
+    event.preventDefault();
+    continuationDrawingRef.current = false;
+    continuationInteractionRef.current = null;
+
+    const draft = continuationDraftRef.current;
+
+    if (!draft || draft.width < 10 || draft.height < 10) {
+      continuationDraftRef.current = null;
+      setContinuationDraft(null);
+      redrawOverlay(cropRef.current);
+      setStatus("El bloque adicional fue demasiado pequeño.");
+      return;
+    }
+
+    const blob = await createCombinedCropBlob(
+      cropRef.current,
+      continuationBlocksRef.current,
+      draft
+    );
+
+    if (blob) replacePreview(blob);
+
+    setDetectedAlternatives(
+      mergeAlternativesFromCrops(
+        cropRef.current,
+        continuationBlocksRef.current,
+        draft
+      )
+    );
+
+    setStatus(
+      "Bloque de continuación listo. Ajusta sus bordes si hace falta y luego confírmalo."
+    );
+  }
+
+  function handleCanvasDown(event) {
+    if (crossPageModeRef.current) {
+      beginCrossPageCrop(event);
+    } else if (addingContinuationRef.current) {
+      beginContinuationCrop(event);
+    } else {
+      beginCrop(event);
+    }
+  }
+
+  function handleCanvasMove(event) {
+    if (crossPageModeRef.current) {
+      moveCrossPageCrop(event);
+    } else if (addingContinuationRef.current) {
+      moveContinuationCrop(event);
+    } else {
+      moveCrop(event);
+    }
+  }
+
+  function handleCanvasUp(event) {
+    if (crossPageModeRef.current) {
+      endCrossPageCrop(event);
+    } else if (addingContinuationRef.current) {
+      endContinuationCrop(event);
+    } else {
+      endCrop(event);
+    }
+  }
+
+  function startContinuationBlock() {
+    if (!cropRef.current) {
+      setStatus("Primero selecciona la parte principal de la pregunta.");
+      return;
+    }
+
+    addingContinuationRef.current = true;
+    setAddingContinuation(true);
+    continuationDraftRef.current = null;
+    setContinuationDraft(null);
+
+    redrawOverlay(cropRef.current);
+
+    setStatus(
+      "Selecciona el bloque donde continúa la misma pregunta. El recorte principal no se modificará."
+    );
+  }
+
+  async function confirmContinuationBlock() {
+    const draft = continuationDraftRef.current;
+    if (!draft) return;
+
+    const nextBlocks = [
+      ...continuationBlocksRef.current,
+      {
+        id: `${Date.now()}-${Math.random()}`,
+        crop: { ...draft }
+      }
+    ];
+
+    continuationBlocksRef.current = nextBlocks;
+    setContinuationBlocks(nextBlocks);
+
+    continuationDraftRef.current = null;
+    setContinuationDraft(null);
+    addingContinuationRef.current = false;
+    setAddingContinuation(false);
+
+    const blob = await createCombinedCropBlob(
+      cropRef.current,
+      nextBlocks
+    );
+
+    if (blob) replacePreview(blob);
+
+    setDetectedAlternatives(
+      mergeAlternativesFromCrops(cropRef.current, nextBlocks)
+    );
+
+    redrawOverlay(cropRef.current);
+
+    setStatus(
+      `Bloque añadido. La pregunta ahora está formada por ${nextBlocks.length + 1} bloques.`
+    );
+  }
+
+  function cancelContinuationBlock() {
+    continuationDraftRef.current = null;
+    setContinuationDraft(null);
+    addingContinuationRef.current = false;
+    setAddingContinuation(false);
+
+    setDetectedAlternatives(
+      mergeAlternativesFromCrops(
+        cropRef.current,
+        continuationBlocksRef.current
+      )
+    );
+
+    redrawOverlay(cropRef.current);
+
+    // Restaurar la vista previa sin el borrador.
+    (async () => {
+      const blob = await createCombinedCropBlob(
+        cropRef.current,
+        continuationBlocksRef.current
+      );
+      if (blob) replacePreview(blob);
+    })();
+
+    setStatus("Se canceló el bloque adicional.");
+  }
+
+  async function removeContinuationBlock(blockId) {
+    const nextBlocks = continuationBlocksRef.current.filter(
+      (block) => block.id !== blockId
+    );
+
+    continuationBlocksRef.current = nextBlocks;
+    setContinuationBlocks(nextBlocks);
+
+    setDetectedAlternatives(
+      mergeAlternativesFromCrops(cropRef.current, nextBlocks)
+    );
+
+    const blob =
+      nextBlocks.length > 0
+        ? await createCombinedCropBlob(cropRef.current, nextBlocks)
+        : await createCropBlob(cropRef.current);
+
+    if (blob) replacePreview(blob);
+    redrawOverlay(cropRef.current);
+
+    setStatus("Bloque de continuación eliminado.");
+  }
+
+  async function generateCrop() {
+    try {
+      const localAlternatives = refreshAlternativesForCrop(cropRef.current);
+      const blob = await createCropBlob();
+      if (!blob) return;
+      replacePreview(blob);
+      const altText = interactionMode === "question"
+        ? ` · ${localAlternatives.length} alternativa(s) detectada(s) dentro del recorte`
+        : "";
+      setStatus(`Recorte generado${altText}. Revísalo y luego pulsa “Aprobar y guardar”.`);
+    } catch (error) {
+      console.error(error);
+      setStatus("No se pudo generar el recorte.");
+    }
+  }
+
+  async function approveAndSave() {
+    if (!previewBlob || !fileName) return;
+
+    const cleanNumber = questionNumber.trim();
+    if (!cleanNumber) {
+      setStatus("Escribe el número de la pregunta antes de guardarla.");
+      return;
+    }
+
+    try {
+      setSaving(true);
+      const linkedContext = savedContexts.find(
+        (context) => String(context.id) === String(questionContextId)
+      );
+
+      const origin = crossPageModeRef.current
+        ? crossPageOriginRef.current
+        : null;
+
+      const crossPageBlocks = crossPageModeRef.current
+        ? crossPagePartsRef.current
+            .slice(1)
+            .map((part) => ({
+              pageNumber: part.pageNumber,
+              crop: part.crop ? { ...part.crop } : null,
+              acrossPage: true
+            }))
+        : [];
+
+      const finalAlternatives = crossPageModeRef.current
+        ? crossPageAlternativesRef.current
+        : detectedAlternatives;
+
+      await saveQuestion({
+        pdfName: fileName,
+        pageNumber: origin?.pageNumber || pageNumber,
+        pages: crossPageModeRef.current
+          ? [...new Set(crossPagePartsRef.current.map((part) => part.pageNumber))]
+          : [pageNumber],
+        questionNumber: cleanNumber,
+        imageBlob: previewBlob,
+        crop: origin?.crop || cropRef.current,
+        continuationBlocks: [
+          ...(origin?.samePageBlocks || continuationBlocksRef.current.map((block) => ({
+            crop: { ...block.crop }
+          }))),
+          ...crossPageBlocks
+        ],
+        alternatives: finalAlternatives,
+        correctAnswer: correctAnswer || "",
+        contextId: linkedContext?.id || null,
+        contextTitle: linkedContext?.title || "",
+        createdAt: new Date().toISOString()
+      });
+
+      await refreshSaved(fileName);
+      replacePreview(null);
+      setCrop(null);
+      cropRef.current = null;
+      setCorrectAnswer("");
+
+      continuationBlocksRef.current = [];
+      continuationDraftRef.current = null;
+      addingContinuationRef.current = false;
+      setContinuationBlocks([]);
+      setContinuationDraft(null);
+      setAddingContinuation(false);
+
+      crossPageModeRef.current = false;
+      crossPageOriginRef.current = null;
+      crossPagePartsRef.current = [];
+      crossPageAlternativesRef.current = [];
+      crossPageDraftRef.current = null;
+      crossPageDraftBlobRef.current = null;
+      crossPageInteractionRef.current = null;
+      crossPageDrawingRef.current = false;
+      setCrossPageMode(false);
+      setCrossPageDraft(null);
+      setCrossPagePartCount(0);
+
+      redrawOverlay(null);
+
+      const contextText = linkedContext ? ` · vinculada a la lectura “${linkedContext.title}”` : "";
+      setStatus(`Pregunta ${cleanNumber} aprobada y guardada${contextText}.`);
+    } catch (error) {
+      console.error(error);
+      setStatus("No se pudo guardar la pregunta en el navegador.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function clearCrop() {
+    setCrop(null);
+    cropRef.current = null;
+    replacePreview(null);
+    setDetectedAlternatives([]);
+    setCorrectAnswer("");
+
+    continuationBlocksRef.current = [];
+    continuationDraftRef.current = null;
+    addingContinuationRef.current = false;
+    setContinuationBlocks([]);
+    setContinuationDraft(null);
+    setAddingContinuation(false);
+
+    crossPageModeRef.current = false;
+    crossPageOriginRef.current = null;
+    crossPagePartsRef.current = [];
+    crossPageAlternativesRef.current = [];
+    crossPageDraftRef.current = null;
+    crossPageDraftBlobRef.current = null;
+    crossPageInteractionRef.current = null;
+    crossPageDrawingRef.current = false;
+    setCrossPageMode(false);
+    setCrossPageDraft(null);
+    setCrossPagePartCount(0);
+
+    redrawOverlay(null);
+    setStatus("Selección limpiada. Puedes marcar otra zona.");
+  }
+
+  async function createFullPageContext() {
+    if (!pdf || !fileName) return;
+
+    try {
+      setSavingContext(true);
+      const title = contextTitle.trim() || `Lectura ${savedContexts.length + 1}`;
+      const imageBlob = await renderPdfPageToBlob(pageNumber);
+
+      const id = await saveContext({
+        pdfName: fileName,
+        title,
+        pages: [{
+          pageNumber,
+          imageBlob,
+          sourceType: "fullPage",
+          crop: null
+        }],
+        createdAt: new Date().toISOString()
+      });
+
+      setContextTitle("");
+      setContextTargetId(String(id));
+      setQuestionContextId(String(id));
+      await refreshContexts(fileName);
+      setStatus(`“${title}” guardado con la página ${pageNumber} completa.`);
+    } catch (error) {
+      console.error(error);
+      setStatus("No se pudo guardar la página como contexto.");
+    } finally {
+      setSavingContext(false);
+    }
+  }
+
+  async function createSelectionContext() {
+    if (!cropRef.current) {
+      setStatus("Selecciona primero el área de la lectura o infografía.");
+      return;
+    }
+
+    try {
+      setSavingContext(true);
+      const title = contextTitle.trim() || `Lectura ${savedContexts.length + 1}`;
+      const imageBlob = previewBlob || await createCropBlob();
+
+      const id = await saveContext({
+        pdfName: fileName,
+        title,
+        pages: [{
+          pageNumber,
+          imageBlob,
+          sourceType: "selection",
+          crop: cropRef.current
+        }],
+        createdAt: new Date().toISOString()
+      });
+
+      setContextTitle("");
+      setContextTargetId(String(id));
+      setQuestionContextId(String(id));
+      await refreshContexts(fileName);
+      setStatus(`“${title}” guardado usando la selección de la página ${pageNumber}.`);
+    } catch (error) {
+      console.error(error);
+      setStatus("No se pudo guardar la selección como contexto.");
+    } finally {
+      setSavingContext(false);
+    }
+  }
+
+  async function appendCurrentPageToContext() {
+    if (!contextTargetId) {
+      setStatus("Selecciona primero la lectura a la que deseas añadir la página.");
+      return;
+    }
+
+    try {
+      setSavingContext(true);
+      const imageBlob = await renderPdfPageToBlob(pageNumber);
+      const result = await addPageToContext(Number(contextTargetId), {
+        pageNumber,
+        imageBlob,
+        sourceType: "fullPage",
+        crop: null
+      });
+
+      if (result.duplicated) {
+        setStatus(`La página ${pageNumber} ya está dentro de esa lectura.`);
+      } else {
+        await refreshContexts(fileName);
+        setStatus(`Página ${pageNumber} añadida a la lectura.`);
+      }
+    } catch (error) {
+      console.error(error);
+      setStatus("No se pudo añadir la página a la lectura.");
+    } finally {
+      setSavingContext(false);
+    }
+  }
+
+  async function appendSelectionToContext() {
+    if (!contextTargetId) {
+      setStatus("Selecciona primero la lectura.");
+      return;
+    }
+    if (!cropRef.current) {
+      setStatus("Selecciona el área que deseas añadir a la lectura.");
+      return;
+    }
+
+    try {
+      setSavingContext(true);
+      const imageBlob = previewBlob || await createCropBlob();
+      const result = await addPageToContext(Number(contextTargetId), {
+        pageNumber,
+        imageBlob,
+        sourceType: "selection",
+        crop: cropRef.current
+      });
+
+      if (result.duplicated) {
+        setStatus(`Esta selección de la página ${pageNumber} ya está registrada en esa lectura.`);
+      } else {
+        await refreshContexts(fileName);
+        setStatus(`Selección de la página ${pageNumber} añadida a la lectura.`);
+      }
+    } catch (error) {
+      console.error(error);
+      setStatus("No se pudo añadir la selección a la lectura.");
+    } finally {
+      setSavingContext(false);
+    }
+  }
+
+  async function setSavedQuestionAnswer(question, letter) {
+    const normalized = String(letter || "")
+      .trim()
+      .toUpperCase();
+
+    const nextAnswer =
+      question.correctAnswer === normalized
+        ? ""
+        : normalized;
+
+    try {
+      setAnswerSavingId(question.id);
+
+      await updateQuestionCorrectAnswer(
+        question.id,
+        nextAnswer
+      );
+
+      setSavedQuestions((current) =>
+        current.map((item) =>
+          item.id === question.id
+            ? {
+                ...item,
+                correctAnswer: nextAnswer
+              }
+            : item
+        )
+      );
+
+      setStatus(
+        nextAnswer
+          ? `Pregunta ${question.questionNumber}: respuesta correcta ${nextAnswer} guardada localmente.`
+          : `Pregunta ${question.questionNumber}: respuesta correcta eliminada.`
+      );
+    } catch (error) {
+      console.error(error);
+      setStatus(
+        "No se pudo actualizar la respuesta correcta."
+      );
+    } finally {
+      setAnswerSavingId(null);
+    }
+  }
+
+  async function removeSaved(question) {
+    const ok = window.confirm(`¿Eliminar la pregunta ${question.questionNumber} guardada?`);
+    if (!ok) return;
+
+    await deleteQuestion(question.id);
+    await refreshSaved(fileName);
+    setStatus(`Pregunta ${question.questionNumber} eliminada.`);
+  }
+
+  async function renameSaved(question) {
+    const next = window.prompt("Nuevo número de pregunta:", question.questionNumber);
+    if (next === null) return;
+    const value = next.trim();
+    if (!value) return;
+
+    await updateQuestionNumber(question.id, value);
+    await refreshSaved(fileName);
+    setStatus(`Pregunta actualizada a ${value}.`);
+  }
+
+  async function changeSavedQuestionContext(question, nextId) {
+    const context = savedContexts.find((item) => String(item.id) === String(nextId));
+
+    await updateQuestionContext(
+      question.id,
+      context?.id || null,
+      context?.title || ""
+    );
+    await refreshSaved(fileName);
+    setStatus(
+      context
+        ? `Pregunta ${question.questionNumber} vinculada a la lectura “${context.title}”.`
+        : `Pregunta ${question.questionNumber} quedó sin lectura.`
+    );
+  }
+
+  async function renameContext(context) {
+    const next = window.prompt("Nombre de la lectura:", context.title);
+    if (next === null) return;
+    const value = next.trim();
+    if (!value) return;
+
+    await updateContextTitle(context.id, value);
+    await Promise.all([
+      refreshContexts(fileName),
+      refreshSaved(fileName)
+    ]);
+    setStatus(`Lectura actualizada a “${value}”.`);
+  }
+
+  async function removeContext(context) {
+    const ok = window.confirm(
+      `¿Eliminar “${context.title}”? Las preguntas vinculadas no se eliminarán, solo quedarán sin lectura.`
+    );
+    if (!ok) return;
+
+    await deleteContext(context.id);
+
+    if (String(questionContextId) === String(context.id)) {
+      setQuestionContextId("");
+    }
+    if (String(contextTargetId) === String(context.id)) {
+      setContextTargetId("");
+    }
+
+    await Promise.all([
+      refreshContexts(fileName),
+      refreshSaved(fileName)
+    ]);
+    setStatus(`Lectura “${context.title}” eliminada.`);
+  }
+
+  async function analyzeWholeExam() {
+    if (!pdf || examAnalysisRunning) return;
+
+    if (crossPageModeRef.current || addingContinuationRef.current) {
+      setStatus(
+        "Termina primero la pregunta que estás editando antes de analizar todo el examen."
+      );
+      return;
+    }
+
+    examAnalysisCancelRef.current = false;
+    setExamAnalysisRunning(true);
+    setExamAnalysisOpen(true);
+    setExamAnalysis([]);
+    setExamAnalysisProgress({ current: 0, total: pdf.numPages });
+    setExamAnalysisMeta({
+      pagesWithoutText: 0,
+      pagesWithTextNoQuestions: 0,
+      errors: 0
+    });
+    setStatus(
+      `Analizando ${pdf.numPages} página(s) localmente en tu navegador...`
+    );
+
+    const collected = [];
+    let pagesWithoutText = 0;
+    let pagesWithTextNoQuestions = 0;
+    let errors = 0;
+
+    try {
+      for (let pageIndex = 1; pageIndex <= pdf.numPages; pageIndex += 1) {
+        if (examAnalysisCancelRef.current) break;
+
+        try {
+          const page = await pdf.getPage(pageIndex);
+          const analysisScale = 1.35;
+          const viewport = page.getViewport({ scale: analysisScale });
+          const textContent = await page.getTextContent();
+
+          const mappedItems = textContent.items
+            .filter((item) => normalizePdfText(item.str))
+            .map((item) => {
+              const tx = pdfjsLib.Util.transform(
+                viewport.transform,
+                item.transform
+              );
+              const height = Math.max(8, Math.hypot(tx[2], tx[3]));
+              const width = Math.max(
+                2,
+                Number(item.width || 0) * analysisScale
+              );
+              const x = tx[4];
+              const top = tx[5] - height;
+
+              return {
+                text: normalizePdfText(item.str),
+                x,
+                top,
+                width,
+                height,
+                right: x + width,
+                bottom: top + height
+              };
+            });
+
+          const lines = groupTextItemsIntoLines(mappedItems);
+
+          if (!lines.length) {
+            pagesWithoutText += 1;
+          } else {
+            const detections = buildPageDetections(
+              lines,
+              mappedItems,
+              viewport.width,
+              viewport.height
+            );
+
+            if (!detections.length) {
+              pagesWithTextNoQuestions += 1;
+            }
+
+            detections.forEach((detection) => {
+              collected.push({
+                pageNumber: pageIndex,
+                number: detection.number,
+                alternatives: detection.alternatives || [],
+                detectedLetters: detection.detectedLetters || [],
+                missingLetters: detection.missingLetters || [],
+                confidence: detection.confidence || "revisar",
+                needsReview: Boolean(detection.needsReview),
+                column: detection.column || "single"
+              });
+            });
+          }
+        } catch (pageError) {
+          console.error(`Error analizando página ${pageIndex}`, pageError);
+          errors += 1;
+        }
+
+        const sorted = [...collected].sort((a, b) => {
+          if (a.pageNumber !== b.pageNumber) {
+            return a.pageNumber - b.pageNumber;
+          }
+          const aNum = Number(a.number);
+          const bNum = Number(b.number);
+          if (Number.isFinite(aNum) && Number.isFinite(bNum)) {
+            return aNum - bNum;
+          }
+          return String(a.number).localeCompare(String(b.number));
+        });
+
+        setExamAnalysis(sorted);
+        setExamAnalysisProgress({
+          current: pageIndex,
+          total: pdf.numPages
+        });
+        setExamAnalysisMeta({
+          pagesWithoutText,
+          pagesWithTextNoQuestions,
+          errors
+        });
+
+        // Ceder brevemente el hilo evita congelar la interfaz en PDFs largos.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+
+      const wasCancelled = examAnalysisCancelRef.current;
+      const reviewCount = collected.filter((item) => item.needsReview).length;
+
+      setStatus(
+        wasCancelled
+          ? `Análisis detenido: ${collected.length} pregunta(s) encontradas hasta ahora.`
+          : `Análisis completo: ${collected.length} pregunta(s) encontradas · ${reviewCount} para revisar.`
+      );
+    } finally {
+      setExamAnalysisRunning(false);
+      examAnalysisCancelRef.current = false;
+    }
+  }
+
+
+  async function buildBulkPageData(targetPageNumber) {
+    const page = await pdf.getPage(targetPageNumber);
+    const analysisScale = 1.35;
+    const viewport = page.getViewport({ scale: analysisScale });
+    const textContent = await page.getTextContent();
+
+    const mappedItems = textContent.items
+      .filter((item) => normalizePdfText(item.str))
+      .map((item) => {
+        const tx = pdfjsLib.Util.transform(
+          viewport.transform,
+          item.transform
+        );
+
+        const height = Math.max(8, Math.hypot(tx[2], tx[3]));
+        const width = Math.max(
+          2,
+          Number(item.width || 0) * analysisScale
+        );
+        const x = tx[4];
+        const top = tx[5] - height;
+
+        return {
+          text: normalizePdfText(item.str),
+          x,
+          top,
+          width,
+          height,
+          right: x + width,
+          bottom: top + height
+        };
+      });
+
+    const lines = groupTextItemsIntoLines(mappedItems);
+    const detections = buildPageDetections(
+      lines,
+      mappedItems,
+      viewport.width,
+      viewport.height
+    );
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.floor(viewport.width);
+    canvas.height = Math.floor(viewport.height);
+
+    await page.render({
+      canvasContext: canvas.getContext("2d"),
+      viewport
+    }).promise;
+
+    return {
+      canvas,
+      mappedItems,
+      detections
+    };
+  }
+
+  async function cropCanvasToBlob(sourceCanvas, rectangle) {
+    if (!sourceCanvas || !rectangle) return null;
+
+    const x = Math.max(0, Math.floor(rectangle.x));
+    const y = Math.max(0, Math.floor(rectangle.y));
+    const width = Math.min(
+      sourceCanvas.width - x,
+      Math.max(1, Math.floor(rectangle.width))
+    );
+    const height = Math.min(
+      sourceCanvas.height - y,
+      Math.max(1, Math.floor(rectangle.height))
+    );
+
+    if (width <= 1 || height <= 1) return null;
+
+    const output = document.createElement("canvas");
+    output.width = width;
+    output.height = height;
+
+    output.getContext("2d").drawImage(
+      sourceCanvas,
+      x,
+      y,
+      width,
+      height,
+      0,
+      0,
+      width,
+      height
+    );
+
+    return canvasToBlob(output, "image/png", 1);
+  }
+
+  async function saveRemainingHighConfidenceQuestions() {
+    if (!pdf || bulkSaveRunning || !examAnalysis.length) return;
+
+    const savedNumbers = new Set(
+      savedQuestions.map((question) =>
+        String(question.questionNumber)
+      )
+    );
+
+    const pendingReview = examAnalysis.filter(
+      (item) =>
+        item.needsReview &&
+        !savedNumbers.has(String(item.number))
+    );
+
+    if (pendingReview.length > 0) {
+      setStatus(
+        `Todavía faltan ${pendingReview.length} pregunta(s) por revisar. Corrígelas antes de guardar el resto automáticamente.`
+      );
+      return;
+    }
+
+    const remaining = examAnalysis
+      .filter(
+        (item) =>
+          !item.needsReview &&
+          !savedNumbers.has(String(item.number))
+      )
+      .sort((a, b) => {
+        if (a.pageNumber !== b.pageNumber) {
+          return a.pageNumber - b.pageNumber;
+        }
+
+        const aNum = Number(a.number);
+        const bNum = Number(b.number);
+
+        if (Number.isFinite(aNum) && Number.isFinite(bNum)) {
+          return aNum - bNum;
+        }
+
+        return String(a.number).localeCompare(String(b.number));
+      });
+
+    if (!remaining.length) {
+      setStatus("Todas las preguntas detectadas ya están guardadas.");
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `Se guardarán ${remaining.length} pregunta(s) de confianza alta en el orden del examen.\n\nTodo se procesará localmente en este navegador. ¿Continuar?`
+    );
+
+    if (!confirmed) return;
+
+    setBulkSaveRunning(true);
+    setBulkSaveFailed([]);
+    setBulkSaveProgress({
+      current: 0,
+      total: remaining.length,
+      question: ""
+    });
+
+    setStatus(
+      `Guardando ${remaining.length} pregunta(s) de confianza alta localmente...`
+    );
+
+    const failed = [];
+    let completed = 0;
+
+    try {
+      const byPage = new Map();
+
+      remaining.forEach((item) => {
+        if (!byPage.has(item.pageNumber)) {
+          byPage.set(item.pageNumber, []);
+        }
+        byPage.get(item.pageNumber).push(item);
+      });
+
+      for (const [targetPageNumber, items] of byPage.entries()) {
+        let pageData;
+
+        try {
+          pageData = await buildBulkPageData(targetPageNumber);
+        } catch (error) {
+          console.error(
+            `No se pudo preparar página ${targetPageNumber}`,
+            error
+          );
+
+          items.forEach((item) => {
+            failed.push({
+              pageNumber: item.pageNumber,
+              number: item.number,
+              reason: "No se pudo procesar la página"
+            });
+            completed += 1;
+          });
+
+          setBulkSaveProgress({
+            current: completed,
+            total: remaining.length,
+            question: ""
+          });
+
+          continue;
+        }
+
+        for (const item of items) {
+          setBulkSaveProgress({
+            current: completed,
+            total: remaining.length,
+            question: String(item.number)
+          });
+
+          try {
+            const detection = pageData.detections.find(
+              (candidate) =>
+                String(candidate.number) === String(item.number)
+            );
+
+            if (!detection?.crop || detection.needsReview) {
+              throw new Error(
+                "La pregunta dejó de cumplir los criterios de confianza alta"
+              );
+            }
+
+            const strictAlternatives =
+              extractAlternativesInsideCrop(
+                pageData.mappedItems,
+                detection.crop
+              );
+
+            const detectedLetters = new Set(
+              strictAlternatives.map((alternative) =>
+                alternative.letter
+              )
+            );
+
+            const hasFiveOptions =
+              ["A", "B", "C", "D", "E"].every((letter) =>
+                detectedLetters.has(letter)
+              );
+
+            // Seguridad: si durante el guardado la detección cambia,
+            // NO se guarda silenciosamente. Se devuelve a revisión.
+            if (!hasFiveOptions) {
+              throw new Error(
+                "No se confirmaron las cinco opciones A-E"
+              );
+            }
+
+            const imageBlob = await cropCanvasToBlob(
+              pageData.canvas,
+              detection.crop
+            );
+
+            if (!imageBlob) {
+              throw new Error("No se pudo generar el recorte");
+            }
+
+            await saveQuestion({
+              pdfName: fileName,
+              pageNumber: targetPageNumber,
+              pages: [targetPageNumber],
+              questionNumber: String(item.number),
+              imageBlob,
+              crop: { ...detection.crop },
+              continuationBlocks: [],
+              alternatives: strictAlternatives,
+              correctAnswer: "",
+              contextId: null,
+              contextTitle: "",
+              autoSaved: true,
+              confidence: "alta",
+              createdAt: new Date().toISOString()
+            });
+          } catch (error) {
+            console.error(
+              `Pregunta ${item.number} no se guardó automáticamente`,
+              error
+            );
+
+            failed.push({
+              pageNumber: item.pageNumber,
+              number: item.number,
+              reason: error?.message || "Necesita revisión"
+            });
+          }
+
+          completed += 1;
+
+          setBulkSaveProgress({
+            current: completed,
+            total: remaining.length,
+            question: String(item.number)
+          });
+
+          // Ceder el hilo mantiene la interfaz fluida.
+          await new Promise((resolve) =>
+            window.setTimeout(resolve, 0)
+          );
+        }
+      }
+
+      await refreshSaved(fileName);
+
+      if (failed.length) {
+        const failedNumbers = new Set(
+          failed.map((item) => String(item.number))
+        );
+
+        setExamAnalysis((current) =>
+          current.map((item) =>
+            failedNumbers.has(String(item.number))
+              ? {
+                  ...item,
+                  needsReview: true,
+                  confidence: "revisar"
+                }
+              : item
+          )
+        );
+
+        setBulkSaveFailed(failed);
+        setExamAnalysisFilter("review");
+
+        setStatus(
+          `Guardado automático terminado. ${remaining.length - failed.length} guardada(s) y ${failed.length} devuelta(s) a revisión por seguridad.`
+        );
+      } else {
+        setBulkSaveFailed([]);
+        setStatus(
+          `Listo: ${remaining.length} pregunta(s) de confianza alta guardadas automáticamente y en orden.`
+        );
+      }
+    } finally {
+      setBulkSaveRunning(false);
+      setBulkSaveProgress({
+        current: 0,
+        total: 0,
+        question: ""
+      });
+    }
+  }
+
+  function stopWholeExamAnalysis() {
+    examAnalysisCancelRef.current = true;
+    setStatus("Deteniendo el análisis después de la página actual...");
+  }
+
+  function scrollToQuestionWorkspace() {
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        const target = questionWorkspaceRef.current;
+        if (!target) return;
+
+        const top =
+          target.getBoundingClientRect().top +
+          window.scrollY -
+          18;
+
+        window.scrollTo({
+          top: Math.max(0, top),
+          behavior: "smooth"
+        });
+      }, 70);
+    });
+  }
+
+  function openExamDetection(item) {
+    if (!item) return;
+
+    setInteractionMode("question");
+    setExamAnalysisOpen(true);
+    setPendingExamJump({
+      pageNumber: item.pageNumber,
+      number: item.number
+    });
+
+    scrollToQuestionWorkspace();
+
+    if (pageNumber !== item.pageNumber) {
+      setPageNumber(item.pageNumber);
+      setStatus(
+        `Abriendo página ${item.pageNumber} · Pregunta ${item.number}...`
+      );
+      return;
+    }
+
+    if (pageDetectionsPage === item.pageNumber) {
+      const match = pageDetections.find(
+        (detection) => String(detection.number) === String(item.number)
+      );
+
+      if (match) {
+        setPendingExamJump(null);
+        applyDetectedQuestion(match);
+      }
+    }
+  }
+
+  async function applyDetectedQuestion(detection) {
+    if (!detection?.crop) return;
+
+    const rectangle = { ...detection.crop };
+
+    setInteractionMode("question");
+
+    continuationBlocksRef.current = [];
+    continuationDraftRef.current = null;
+    addingContinuationRef.current = false;
+    setContinuationBlocks([]);
+    setContinuationDraft(null);
+    setAddingContinuation(false);
+
+    crossPageModeRef.current = false;
+    crossPageOriginRef.current = null;
+    crossPagePartsRef.current = [];
+    crossPageAlternativesRef.current = [];
+    crossPageDraftRef.current = null;
+    crossPageDraftBlobRef.current = null;
+    setCrossPageMode(false);
+    setCrossPageDraft(null);
+    setCrossPagePartCount(0);
+
+    setQuestionNumber(String(detection.number));
+    setCorrectAnswer("");
+    setQuestionContextId(
+      keepContextForNext ? questionContextId : ""
+    );
+    const strictAlternatives = extractAlternativesInsideCrop(
+      pageTextItems,
+      rectangle
+    );
+    setDetectedAlternatives(strictAlternatives);
+    setCrop(rectangle);
+    cropRef.current = rectangle;
+    suggestedCropRef.current = { ...rectangle };
+    setHasSuggestedCrop(true);
+    setCropAdjusted(false);
+    redrawOverlay(rectangle);
+
+    try {
+      const blob = await createCropBlob();
+      if (blob) replacePreview(blob);
+
+      const altCount = strictAlternatives.length;
+
+      const reviewText = detection.needsReview
+        ? " · conviene revisar los límites"
+        : "";
+
+      setStatus(
+        `Pregunta ${detection.number} seleccionada automáticamente · ${altCount} alternativa(s) detectada(s)${reviewText}. Puedes ajustar el rectángulo desde sus bordes.`
+      );
+    } catch (error) {
+      console.error(error);
+      setStatus(
+        "Se detectó la pregunta, pero no pude generar la vista previa automática."
+      );
+    }
+  }
+
+  function chooseQuestionMode() {
+    setInteractionMode("question");
+    setStatus("Modo pregunta: selecciona manualmente o usa una detección automática.");
+  }
+
+  function chooseContextMode() {
+    setInteractionMode("context");
+    setStatus("Modo lectura: puedes guardar la página completa o una selección.");
+  }
+
+  function previousPage() {
+    if (crossPageModeRef.current) {
+      setStatus(
+        "Estás completando una pregunta entre páginas. Confirma o cancela la continuación antes de retroceder."
+      );
+      return;
+    }
+
+    if (pageNumber > 1) setPageNumber((p) => p - 1);
+  }
+
+  function nextPage() {
+    if (crossPageModeRef.current) {
+      setStatus(
+        "Usa “Continuar otra página” para conservar la pregunta que estás armando."
+      );
+      return;
+    }
+
+    if (pdf && pageNumber < pdf.numPages) {
+      setPageNumber((p) => p + 1);
+    }
+  }
+
+  const savedQuestionNumberSet = new Set(
+    savedQuestions.map((question) => String(question.questionNumber))
+  );
+
+  const examHighConfidenceCount = examAnalysis.filter(
+    (item) => !item.needsReview
+  ).length;
+
+  const examReviewCount = examAnalysis.filter(
+    (item) => item.needsReview
+  ).length;
+
+  const unsavedExamReviewCount = examAnalysis.filter(
+    (item) =>
+      item.needsReview &&
+      !savedQuestionNumberSet.has(String(item.number))
+  ).length;
+
+  const unsavedHighConfidenceCount = examAnalysis.filter(
+    (item) =>
+      !item.needsReview &&
+      !savedQuestionNumberSet.has(String(item.number))
+  ).length;
+
+  const filteredExamAnalysis = examAnalysis.filter((item) => {
+    if (examAnalysisFilter === "review") return item.needsReview;
+    if (examAnalysisFilter === "high") return !item.needsReview;
+    if (examAnalysisFilter === "saved") {
+      return savedQuestionNumberSet.has(String(item.number));
+    }
+    return true;
+  });
+
+  const answeredKeyCount = savedQuestions.filter(
+    (question) => /^[A-E]$/.test(String(question.correctAnswer || ""))
+  ).length;
+
+  const pendingKeyCount =
+    savedQuestions.length - answeredKeyCount;
+
+  const filteredAnswerKeyQuestions = savedQuestions.filter(
+    (question) => {
+      const answered = /^[A-E]$/.test(
+        String(question.correctAnswer || "")
+      );
+
+      if (answerKeyFilter === "pending") {
+        return !answered;
+      }
+
+      if (answerKeyFilter === "answered") {
+        return answered;
+      }
+
+      return true;
+    }
+  );
+
+  const expectedExamQuestionCount =
+    examAnalysis.length > 0
+      ? examAnalysis.length
+      : savedQuestions.length;
+
+  const missingSavedQuestionCount = Math.max(
+    0,
+    expectedExamQuestionCount - savedQuestions.length
+  );
+
+  const examReadyForStudents =
+    savedQuestions.length > 0 &&
+    pendingKeyCount === 0 &&
+    missingSavedQuestionCount === 0;
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <img
+            className="schoolLogo"
+            src="/logo-copacabana.png"
+            alt="Logo del Colegio Nuestra Señora de Copacabana"
+          />
+          <div>
+            <strong>Colegio Nuestra Señora de Copacabana</strong>
+            <span>Colegio · Academia</span>
+          </div>
+        </div>
+        <button className="backButton">⌂ Regresar al inicio</button>
+      </header>
+
+      <div className="layout">
+        <aside className="sidebar">
+          <h3>Panel del profesor</h3>
+          <button>⌂ Dashboard</button>
+          <button>▤ Mis cursos</button>
+          <button>▣ Materiales</button>
+          <button>▥ Exámenes</button>
+          <button className="active">✂ Recortar PDF</button>
+          <button>✓ Tareas</button>
+          <button>♙ Alumnos</button>
+          <button>☑ Resultados</button>
+          <div className="motto">
+            <div>◉</div>
+            <p>Disciplina, estudio y superación</p>
+          </div>
+        </aside>
+
+        <main className="content">
+          <section className="titleBlock">
+            <p className="eyebrow">Herramienta principal</p>
+            <h1>Separar preguntas de <span>PDF</span></h1>
+            <p>
+              Guarda preguntas independientes o lecturas de una o varias páginas.
+            </p>
+          </section>
+
+          {!pdf ? (
+            <section className="uploadCard">
+              <div className="uploadIcon">✂</div>
+              <h2>Selecciona un examen PDF</h2>
+              <p>
+                Todo el procesamiento y almacenamiento de esta versión ocurre dentro de tu navegador.
+              </p>
+              <div className="uploadPrimaryActions">
+                <label className="primaryButton">
+                  Elegir PDF
+                  <input type="file" accept="application/pdf" onChange={handlePdf} hidden />
+                </label>
+
+                <label className="backupImportButton">
+                  ↑ Importar respaldo
+                  <input
+                    type="file"
+                    accept=".copacabana,application/json,application/gzip,application/octet-stream"
+                    onChange={importExamBackup}
+                    hidden
+                  />
+                </label>
+              </div>
+
+              {backupBusy && (
+                <div className="backupInlineProgress">
+                  <span>
+                    {backupAction === "import"
+                      ? "Importando respaldo"
+                      : "Preparando respaldo"}
+                  </span>
+                  {backupProgress.total > 0 && (
+                    <b>
+                      {backupProgress.current}/{backupProgress.total}
+                    </b>
+                  )}
+                </div>
+              )}
+
+              {importedBackupInfo && (
+                <div className="importedBackupCard">
+                  <strong>✓ Respaldo restaurado</strong>
+                  <span>{importedBackupInfo.pdfName}</span>
+                  <p>
+                    {importedBackupInfo.questions} pregunta(s) · {importedBackupInfo.lectures} lectura(s) · {importedBackupInfo.answered} clave(s)
+                  </p>
+                  <small>
+                    Carga el PDF original con ese mismo nombre para seguir editando los recortes.
+                  </small>
+                </div>
+              )}
+
+              <div className="status">{status}</div>
+            </section>
+          ) : (
+            <>
+              <section className="toolbar">
+                <div>
+                  <strong>{fileName}</strong>
+                  <span>
+                    Página {pageNumber} de {pdf.numPages} · {savedQuestions.length} pregunta(s) · {savedContexts.length} lectura(s)
+                  </span>
+                </div>
+                <div className="toolbarActions">
+                  {examAnalysisRunning ? (
+                    <button
+                      className="analysisStopButton"
+                      onClick={stopWholeExamAnalysis}
+                    >
+                      ■ Detener análisis
+                    </button>
+                  ) : (
+                    <button
+                      className="analysisButton"
+                      onClick={analyzeWholeExam}
+                    >
+                      ◎ Analizar examen completo
+                    </button>
+                  )}
+                  <button onClick={previousPage} disabled={pageNumber === 1}>← Anterior</button>
+                  <button onClick={nextPage} disabled={pageNumber === pdf.numPages}>Siguiente →</button>
+
+                  <button
+                    className="backupExportButton"
+                    onClick={exportExamBackup}
+                    disabled={
+                      backupBusy ||
+                      (savedQuestions.length === 0 && savedContexts.length === 0)
+                    }
+                    title="Crear un archivo portátil con preguntas, lecturas, recortes y clave"
+                  >
+                    {backupBusy && backupAction === "export"
+                      ? `Respaldando ${backupProgress.current}/${backupProgress.total}`
+                      : "↓ Respaldar examen"}
+                  </button>
+
+                  <label className="backupImportToolbar">
+                    ↑ Importar
+                    <input
+                      type="file"
+                      accept=".copacabana,application/json,application/gzip,application/octet-stream"
+                      onChange={importExamBackup}
+                      hidden
+                    />
+                  </label>
+
+                  <label className="secondaryButton">
+                    Cambiar PDF
+                    <input type="file" accept="application/pdf" onChange={handlePdf} hidden />
+                  </label>
+                </div>
+              </section>
+
+              {(examAnalysisOpen || examAnalysisRunning || examAnalysis.length > 0) && (
+                <section className="examMapPanel">
+                  <div className="examMapHeader">
+                    <div>
+                      <p className="eyebrow">Análisis local del PDF</p>
+                      <h2>Mapa del examen</h2>
+                      <span>
+                        {examAnalysis.length} pregunta(s) · {examHighConfidenceCount} confianza alta · {examReviewCount} para revisar
+                      </span>
+                    </div>
+                    <div className="examMapHeaderActions">
+                      <span className="freeBadge">100% navegador</span>
+
+                      {examAnalysis.length > 0 && (
+                        <button
+                          className={
+                            unsavedExamReviewCount === 0 &&
+                            unsavedHighConfidenceCount > 0
+                              ? "bulkSaveButton ready"
+                              : "bulkSaveButton"
+                          }
+                          onClick={saveRemainingHighConfidenceQuestions}
+                          disabled={
+                            bulkSaveRunning ||
+                            unsavedExamReviewCount > 0 ||
+                            unsavedHighConfidenceCount === 0
+                          }
+                          title={
+                            unsavedExamReviewCount > 0
+                              ? `Corrige primero ${unsavedExamReviewCount} pregunta(s) marcadas para revisar`
+                              : "Guardar automáticamente las preguntas restantes de confianza alta"
+                          }
+                        >
+                          {bulkSaveRunning
+                            ? `Guardando ${bulkSaveProgress.current}/${bulkSaveProgress.total}`
+                            : unsavedExamReviewCount > 0
+                              ? `Corrige ${unsavedExamReviewCount} por revisar`
+                              : unsavedHighConfidenceCount > 0
+                                ? `✓ Guardar resto en orden (${unsavedHighConfidenceCount})`
+                                : "✓ Todo guardado"}
+                        </button>
+                      )}
+
+                      <button
+                        className="examMapToggle"
+                        onClick={() => setExamAnalysisOpen((value) => !value)}
+                      >
+                        {examAnalysisOpen ? "Ocultar" : "Mostrar"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {bulkSaveRunning && (
+                    <div className="bulkSaveProgressWrap">
+                      <div className="analysisProgressText">
+                        <span>
+                          Guardando pregunta {bulkSaveProgress.question || "…"} · {bulkSaveProgress.current} de {bulkSaveProgress.total}
+                        </span>
+                        <b>
+                          {bulkSaveProgress.total
+                            ? Math.round(
+                                (bulkSaveProgress.current /
+                                  bulkSaveProgress.total) *
+                                  100
+                              )
+                            : 0}%
+                        </b>
+                      </div>
+                      <div className="analysisProgressTrack">
+                        <span
+                          style={{
+                            width: `${
+                              bulkSaveProgress.total
+                                ? (bulkSaveProgress.current /
+                                    bulkSaveProgress.total) *
+                                  100
+                                : 0
+                            }%`
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {examAnalysisRunning && (
+                    <div className="analysisProgressWrap">
+                      <div className="analysisProgressText">
+                        <span>
+                          Analizando página {examAnalysisProgress.current} de {examAnalysisProgress.total}
+                        </span>
+                        <b>
+                          {examAnalysisProgress.total
+                            ? Math.round(
+                                (examAnalysisProgress.current /
+                                  examAnalysisProgress.total) *
+                                  100
+                              )
+                            : 0}%
+                        </b>
+                      </div>
+                      <div className="analysisProgressTrack">
+                        <span
+                          style={{
+                            width: `${
+                              examAnalysisProgress.total
+                                ? (examAnalysisProgress.current /
+                                    examAnalysisProgress.total) *
+                                  100
+                                : 0
+                            }%`
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {examAnalysisOpen && (
+                    <>
+                      <div className="examMapFilters">
+                        {[
+                          ["all", "Todas"],
+                          ["review", `Revisar (${examReviewCount})`],
+                          ["high", `Alta (${examHighConfidenceCount})`],
+                          ["saved", `Guardadas (${savedQuestions.length})`]
+                        ].map(([id, label]) => (
+                          <button
+                            key={id}
+                            className={
+                              examAnalysisFilter === id
+                                ? "examFilter active"
+                                : "examFilter"
+                            }
+                            onClick={() => setExamAnalysisFilter(id)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {examAnalysis.length > 0 ? (
+                        <div className="examMapList">
+                          {filteredExamAnalysis.map((item, index) => {
+                            const isSaved = savedQuestionNumberSet.has(
+                              String(item.number)
+                            );
+
+                            return (
+                              <button
+                                key={`${item.pageNumber}-${item.number}-${index}`}
+                                className={
+                                  item.needsReview
+                                    ? "examMapItem review"
+                                    : "examMapItem high"
+                                }
+                                onClick={() => openExamDetection(item)}
+                              >
+                                <span className="examPageBadge">
+                                  Pág. {item.pageNumber}
+                                </span>
+                                <span className="examQuestionBadge">
+                                  {item.number}
+                                </span>
+                                <span className="examMapInfo">
+                                  <b>Pregunta {item.number}</b>
+                                  <small>
+                                    {item.detectedLetters?.length
+                                      ? item.detectedLetters.join(", ")
+                                      : "sin opciones"}
+                                    {item.missingLetters?.length
+                                      ? ` · faltan ${item.missingLetters.join(", ")}`
+                                      : ""}
+                                  </small>
+                                </span>
+                                <span
+                                  className={
+                                    item.needsReview
+                                      ? "examConfidence review"
+                                      : "examConfidence high"
+                                  }
+                                >
+                                  {item.needsReview ? "Revisar" : "Alta"}
+                                </span>
+                                {isSaved && (
+                                  <span className="examSavedBadge">✓ Guardada</span>
+                                )}
+                                <span className="detectedArrow">→</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : examAnalysisRunning ? (
+                        <div className="examMapEmpty">
+                          Buscando preguntas en todas las páginas...
+                        </div>
+                      ) : (
+                        <div className="examMapEmpty">
+                          Pulsa “Analizar examen completo” para crear el mapa de preguntas.
+                        </div>
+                      )}
+
+                      {bulkSaveFailed.length > 0 && (
+                        <div className="bulkSaveWarning">
+                          <strong>
+                            {bulkSaveFailed.length} pregunta(s) no se guardaron automáticamente.
+                          </strong>
+                          <span>
+                            Se movieron a “Revisar” para que el profesor las confirme manualmente.
+                          </span>
+                        </div>
+                      )}
+
+                      {(examAnalysisMeta.pagesWithoutText > 0 ||
+                        examAnalysisMeta.pagesWithTextNoQuestions > 0 ||
+                        examAnalysisMeta.errors > 0) && (
+                        <div className="examMapNotes">
+                          {examAnalysisMeta.pagesWithTextNoQuestions > 0 && (
+                            <span>
+                              {examAnalysisMeta.pagesWithTextNoQuestions} pág. con texto pero sin encabezados de pregunta: podrían ser lecturas.
+                            </span>
+                          )}
+                          {examAnalysisMeta.pagesWithoutText > 0 && (
+                            <span>
+                              {examAnalysisMeta.pagesWithoutText} pág. sin texto interno: requerirán recorte manual/OCR más adelante.
+                            </span>
+                          )}
+                          {examAnalysisMeta.errors > 0 && (
+                            <span>
+                              {examAnalysisMeta.errors} pág. no pudo analizarse.
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </section>
+              )}
+
+              <div className="workspace" ref={questionWorkspaceRef}>
+                <section className="pdfPanel">
+                  <div className="panelHeader">
+                    <div>
+                      <h2>Página del examen</h2>
+                      <p>
+                        Elige qué estás trabajando y usa la detección automática como ayuda.
+                      </p>
+                    </div>
+                    <span>Detección V19.1</span>
+                  </div>
+
+                  <div className="pageModeBar">
+                    <button
+                      className={interactionMode === "question" ? "modeButton active" : "modeButton"}
+                      onClick={chooseQuestionMode}
+                    >
+                      ✂ Recortar como pregunta
+                    </button>
+                    <button
+                      className={interactionMode === "context" ? "modeButton active" : "modeButton"}
+                      onClick={chooseContextMode}
+                    >
+                      ▤ Guardar como lectura
+                    </button>
+                  </div>
+
+                  {interactionMode === "question" && !crossPageMode && (
+                    <div className="autoDetectionBox">
+                      <div className="autoDetectionHeader">
+                        <div>
+                          <strong>Detección automática de esta página</strong>
+                          <span>
+                            {pageHasText
+                              ? `${pageDetections.length} pregunta(s) encontrada(s)`
+                              : "Sin texto seleccionable"}
+                          </span>
+                        </div>
+                        <span className="freeBadge">100% local</span>
+                      </div>
+
+                      {pageDetections.length > 0 ? (
+                        <div className="detectedQuestionList">
+                          {pageDetections.map((detection, index) => (
+                            <button
+                              key={`${detection.number}-${index}`}
+                              onClick={() => applyDetectedQuestion(detection)}
+                              className="detectedQuestionButton"
+                            >
+                              <span className="detectedNumber">{detection.number}</span>
+                              <span className="detectedInfo">
+                                <b>Pregunta {detection.number}</b>
+                                <small>
+                                  {detection.alternatives.length} alternativa(s) · {detection.detectedLetters?.join(", ") || "sin letras"}{detection.missingLetters?.length ? ` · faltan ${detection.missingLetters.join(", ")}` : ""} · {detection.needsReview ? "revisar" : `confianza ${detection.confidence}`}
+                                </small>
+                              </span>
+                              <span className="detectedArrow">→</span>
+                            </button>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="noDetectionMessage">
+                          {pageHasText
+                            ? "No detecté preguntas en esta página. Puedes recortar manualmente o guardarla como lectura."
+                            : "PDF escaneado o sin texto interno: utiliza el recorte manual por ahora."}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {interactionMode === "context" && (
+                    <div className="quickContextBox">
+                      <div>
+                        <strong>Guardar lectura</strong>
+                        <span>
+                          Ideal para textos, infografías o información que será utilizada por varias preguntas.
+                        </span>
+                      </div>
+                      <input
+                        className="questionInput"
+                        value={contextTitle}
+                        onChange={(e) => setContextTitle(e.target.value)}
+                        placeholder={`Ej. Texto N.º 1 o Lectura ${savedContexts.length + 1}`}
+                      />
+                      <div className="quickContextActions">
+                        <button onClick={createFullPageContext} disabled={savingContext}>
+                          ▤ Guardar página completa
+                        </button>
+                        <button onClick={createSelectionContext} disabled={!crop || savingContext}>
+                          ✂ Guardar selección
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {crossPageMode && (
+                    <div className="crossPageBanner">
+                      <div>
+                        <strong>
+                          Continuación de la pregunta {questionNumber}
+                        </strong>
+                        <span>
+                          Inició en la página {crossPageOriginRef.current?.pageNumber} · ahora estás en la página {pageNumber}
+                        </span>
+                      </div>
+                      <span className="crossPageCount">
+                        {crossPagePartCount} parte(s) confirmada(s)
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="canvasWrap">
+                    <canvas ref={canvasRef} className="pdfCanvas" />
+                    <canvas
+                      ref={overlayRef}
+                      className="overlayCanvas"
+                      onMouseDown={handleCanvasDown}
+                      onMouseMove={handleCanvasMove}
+                      onMouseUp={handleCanvasUp}
+                      onMouseLeave={handleCanvasUp}
+                      onTouchStart={handleCanvasDown}
+                      onTouchMove={handleCanvasMove}
+                      onTouchEnd={handleCanvasUp}
+                    />
+                  </div>
+
+                  {(crop || crossPageMode) && interactionMode === "question" && (
+                    <div className="cropEditHint">
+                      <span>
+                        {crossPageMode
+                          ? "Selecciona únicamente la parte que continúa en esta página. Puedes moverla y ajustar sus barritas."
+                          : addingContinuation
+                            ? "Selecciona y ajusta el bloque donde continúa la misma pregunta."
+                            : "Arrastra dentro del recorte para moverlo. Usa las barritas doradas para ajustar los bordes."}
+                      </span>
+
+                      {hasSuggestedCrop && cropAdjusted && (
+                        <button onClick={resetSuggestedCrop}>
+                          ↺ Restablecer sugerencia
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                <aside className="reviewPanel">
+                  {interactionMode === "question" ? (
+                    <>
+                  <div className="reviewTitleRow">
+                    <div>
+                      <p className="eyebrow">Pregunta</p>
+                      <h2>Vista previa</h2>
+                    </div>
+                    <span className="savedCounter">{savedQuestions.length} guardadas</span>
+                  </div>
+
+                  <p className="muted">
+                    {crossPageMode
+                      ? "La vista previa conserva la parte anterior y añade lo que selecciones en esta página."
+                      : "La pregunta puede quedar sola, usar una lectura o continuar en otra página."}
+                  </p>
+
+                  <div className="previewBox">
+                    {previewUrl ? (
+                      <img src={previewUrl} alt="Vista previa del recorte" />
+                    ) : (
+                      <div className="emptyPreview">
+                        <span>▣</span>
+                        <p>Vista previa automática</p>
+                      </div>
+                    )}
+                  </div>
+
+                  <label className="fieldLabel">
+                    Número de pregunta
+                    <input
+                      className="questionInput"
+                      value={questionNumber}
+                      onChange={(e) =>
+                        setQuestionNumber(e.target.value.replace(/[^0-9A-Za-z.-]/g, ""))
+                      }
+                      placeholder="Ej. 11"
+                    />
+                  </label>
+
+                  <label className="fieldLabel">
+                    Lectura asociada
+                    <select
+                      className="questionInput"
+                      value={questionContextId}
+                      onChange={(e) => setQuestionContextId(e.target.value)}
+                    >
+                      <option value="">Sin lectura</option>
+                      {savedContexts.map((context) => (
+                        <option key={context.id} value={context.id}>
+                          {context.title} · {context.pages?.length || 0} pág.
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <div className="currentAnswerBox">
+                    <div className="currentAnswerHeader">
+                      <strong>Respuesta correcta</strong>
+                      <span>
+                        {correctAnswer
+                          ? `Marcada: ${correctAnswer}`
+                          : "Puedes completarla ahora o después"}
+                      </span>
+                    </div>
+
+                    <div className="currentAnswerOptions">
+                      {["A", "B", "C", "D", "E"].map((letter) => (
+                        <button
+                          key={letter}
+                          type="button"
+                          className={
+                            correctAnswer === letter
+                              ? "answerChoice active"
+                              : "answerChoice"
+                          }
+                          onClick={() =>
+                            setCorrectAnswer((current) =>
+                              current === letter ? "" : letter
+                            )
+                          }
+                        >
+                          {letter}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <label className="keepContextRow">
+                    <input
+                      type="checkbox"
+                      checked={keepContextForNext}
+                      onChange={(e) => setKeepContextForNext(e.target.checked)}
+                    />
+                    <span>Mantener esta lectura para las siguientes preguntas</span>
+                  </label>
+
+                  <div className="reviewActions">
+                    <button
+                      className="approveButton"
+                      onClick={approveAndSave}
+                      disabled={
+                        !previewBlob ||
+                        saving ||
+                        (crossPageMode && Boolean(crossPageDraft))
+                      }
+                    >
+                      {saving ? "Guardando..." : "✓ Aprobar y guardar pregunta"}
+                    </button>
+
+                    {!crossPageMode && !addingContinuation ? (
+                      <>
+                        <button
+                          className="continuationButton"
+                          onClick={startContinuationBlock}
+                          disabled={!crop || saving}
+                        >
+                          ＋ Añadir bloque de continuación
+                        </button>
+
+                        <button
+                          className="nextPageContinuationButton"
+                          onClick={startNextPageContinuation}
+                          disabled={!previewBlob || saving || pageNumber >= pdf.numPages}
+                        >
+                          → Continúa en la página siguiente
+                        </button>
+                      </>
+                    ) : !crossPageMode ? (
+                      <div className="continuationDraftActions">
+                        <button
+                          className="continuationConfirm"
+                          onClick={confirmContinuationBlock}
+                          disabled={!continuationDraft}
+                        >
+                          ✓ Confirmar bloque
+                        </button>
+                        <button
+                          className="continuationCancel"
+                          onClick={cancelContinuationBlock}
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="crossPageActions">
+                        {crossPageDraft ? (
+                          <button
+                            className="continuationConfirm"
+                            onClick={confirmCrossPagePart}
+                          >
+                            ✓ Añadir esta página
+                          </button>
+                        ) : (
+                          <div className="crossPageInstruction">
+                            Selecciona sobre el PDF la parte que continúa.
+                          </div>
+                        )}
+
+                        <button
+                          className="nextPageContinuationButton"
+                          onClick={startNextPageContinuation}
+                          disabled={
+                            !previewBlob ||
+                            Boolean(crossPageDraft) ||
+                            pageNumber >= pdf.numPages
+                          }
+                        >
+                          → Continuar otra página
+                        </button>
+
+                        <button
+                          className="continuationCancel"
+                          onClick={cancelCrossPageContinuation}
+                        >
+                          Cancelar continuación
+                        </button>
+                      </div>
+                    )}
+
+                    {continuationBlocks.length > 0 && !crossPageMode && (
+                      <div className="continuationList">
+                        {continuationBlocks.map((block, index) => (
+                          <div key={block.id} className="continuationItem">
+                            <span>Bloque {index + 2}</span>
+                            <button
+                              onClick={() => removeContinuationBlock(block.id)}
+                            >
+                              Eliminar
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <button className="dangerButton" onClick={clearCrop}>
+                      Limpiar selección
+                    </button>
+                  </div>
+
+                  {detectedAlternatives.length > 0 && (
+                    <div className="alternativesDetected">
+                      <strong>Opciones detectadas</strong>
+                      {detectedAlternatives.map((alternative) => (
+                        <div key={alternative.letter} className="alternativeRow">
+                          <span>{alternative.letter}</span>
+                          <p>{alternative.text || "Texto detectado"}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="statusBox">{status}</div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="reviewTitleRow">
+                        <div>
+                          <p className="eyebrow">Lectura</p>
+                          <h2>Guardar lectura</h2>
+                        </div>
+                        <span className="savedCounter">{savedContexts.length} lectura(s)</span>
+                      </div>
+
+                      <p className="muted">
+                        Guarda esta página completa o selecciona solo la parte que contiene el texto, gráfico o infografía.
+                      </p>
+
+                      <label className="fieldLabel">
+                        Nombre de la lectura
+                        <input
+                          className="questionInput"
+                          value={contextTitle}
+                          onChange={(e) => setContextTitle(e.target.value)}
+                          placeholder={`Ej. Texto N.º 1`}
+                        />
+                      </label>
+
+                      <div className="reviewActions">
+                        <button
+                          className="primaryButton"
+                          onClick={createFullPageContext}
+                          disabled={savingContext}
+                        >
+                          ▤ Guardar página completa
+                        </button>
+                        <button
+                          className="approveButton"
+                          onClick={createSelectionContext}
+                          disabled={!crop || savingContext}
+                        >
+                          ✂ Guardar selección
+                        </button>
+                      </div>
+
+                      {savedContexts.length > 0 && (
+                        <div className="appendQuick">
+                          <strong>¿Continúa en otra página?</strong>
+                          <select
+                            className="questionInput"
+                            value={contextTargetId}
+                            onChange={(e) => setContextTargetId(e.target.value)}
+                          >
+                            <option value="">Selecciona una lectura</option>
+                            {savedContexts.map((context) => (
+                              <option key={context.id} value={context.id}>
+                                {context.title}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            onClick={appendCurrentPageToContext}
+                            disabled={!contextTargetId || savingContext}
+                          >
+                            + Añadir página {pageNumber} completa
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="statusBox">{status}</div>
+                    </>
+                  )}
+                </aside>
+              </div>
+
+              {interactionMode === "context" && (
+              <section className="contextBuilder">
+                <div className="contextHeader">
+                  <div>
+                    <p className="eyebrow">Lecturas e infografías</p>
+                    <h2>Lecturas del examen</h2>
+                    <p>
+                      Una lectura puede ocupar una página completa, una selección o varias páginas.
+                    </p>
+                  </div>
+                  <span className="contextCount">{savedContexts.length} lectura(s)</span>
+                </div>
+
+                <div className="contextControls">
+                  <label className="fieldLabel contextTitleField">
+                    Nombre de la nueva lectura
+                    <input
+                      className="questionInput"
+                      value={contextTitle}
+                      onChange={(e) => setContextTitle(e.target.value)}
+                      placeholder={`Ej. Texto N.º 1 o Lectura ${savedContexts.length + 1}`}
+                    />
+                  </label>
+
+                  <div className="contextCreateButtons">
+                    <button
+                      className="contextPrimary"
+                      onClick={createFullPageContext}
+                      disabled={savingContext}
+                    >
+                      ▤ Guardar página completa como nueva lectura
+                    </button>
+
+                    <button
+                      className="contextSecondary"
+                      onClick={createSelectionContext}
+                      disabled={!crop || savingContext}
+                    >
+                      ✂ Guardar selección como nueva lectura
+                    </button>
+                  </div>
+                </div>
+
+                <div className="appendBox">
+                  <div>
+                    <strong>Añadir otra página a la misma lectura</strong>
+                    <p>
+                      Úsalo cuando una lectura continúa en la página siguiente.
+                    </p>
+                  </div>
+
+                  <select
+                    className="questionInput"
+                    value={contextTargetId}
+                    onChange={(e) => setContextTargetId(e.target.value)}
+                  >
+                    <option value="">Selecciona una lectura</option>
+                    {savedContexts.map((context) => (
+                      <option key={context.id} value={context.id}>
+                        {context.title}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="appendActions">
+                    <button
+                      onClick={appendCurrentPageToContext}
+                      disabled={!contextTargetId || savingContext}
+                    >
+                      + Página {pageNumber} completa
+                    </button>
+                    <button
+                      onClick={appendSelectionToContext}
+                      disabled={!contextTargetId || !crop || savingContext}
+                    >
+                      + Selección actual
+                    </button>
+                  </div>
+                </div>
+
+                {savedContexts.length === 0 ? (
+                  <div className="emptySaved">
+                    Todavía no has guardado ninguna lectura.
+                  </div>
+                ) : (
+                  <div className="contextGrid">
+                    {savedContexts.map((context) => (
+                      <article className="contextCard" key={context.id}>
+                        <div className="contextPreview">
+                          {context.pages?.[0]?.imageUrl ? (
+                            <img
+                              src={context.pages[0].imageUrl}
+                              alt={context.title}
+                            />
+                          ) : (
+                            <span>▤</span>
+                          )}
+                        </div>
+
+                        <div className="contextMeta">
+                          <strong>{context.title}</strong>
+                          <span>
+                            {(context.pages || []).length} página(s) · PDF pág.{" "}
+                            {(context.pages || [])
+                              .map((page) => page.pageNumber)
+                              .join(", ")}
+                          </span>
+                        </div>
+
+                        <div className="contextPageStrip">
+                          {(context.pages || []).map((page, index) => (
+                            <span key={`${context.id}-${page.pageNumber}-${index}`}>
+                              {page.sourceType === "selection" ? "✂" : "▤"} {page.pageNumber}
+                            </span>
+                          ))}
+                        </div>
+
+                        <div className="savedActions">
+                          <button onClick={() => renameContext(context)}>
+                            Renombrar
+                          </button>
+                          <button
+                            className="deleteMini"
+                            onClick={() => removeContext(context)}
+                          >
+                            Eliminar
+                          </button>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+              )}
+
+              {savedQuestions.length > 0 && (
+                <>
+                  <section className="examConfigLauncher">
+                    <div className="examConfigLauncherMain">
+                      <div className="examConfigLauncherIcon">
+                        ⚙
+                      </div>
+
+                      <div className="examConfigLauncherText">
+                        <p className="eyebrow">Examen para alumnos</p>
+                        <h2>
+                          {examConfig.title || "Preparar examen"}
+                        </h2>
+                        <div className="examConfigLauncherMeta">
+                          <span>
+                            {savedQuestions.length} preguntas
+                          </span>
+                          <span>•</span>
+                          <span>
+                            {answeredKeyCount}/{savedQuestions.length} claves
+                          </span>
+                          <span>•</span>
+                          <span>
+                            {examConfig.durationMinutes > 0
+                              ? `${examConfig.durationMinutes} min`
+                              : "Sin límite"}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="examConfigLauncherActions">
+                      <span
+                        className={
+                          examReadyForStudents
+                            ? "examReadyBadge ready"
+                            : "examReadyBadge pending"
+                        }
+                      >
+                        {examReadyForStudents
+                          ? "✓ Listo"
+                          : "Pendiente"}
+                      </span>
+
+                      <button
+                        className="openExamConfigButton"
+                        onClick={() =>
+                          setExamConfigPanelOpen((current) => !current)
+                        }
+                      >
+                        {examConfigPanelOpen
+                          ? "Cerrar"
+                          : "⚙ Preparar examen"}
+                      </button>
+                    </div>
+                  </section>
+
+                  {examConfigPanelOpen && (
+                    <section className="examConfigSection expanded">
+                      <div className="examConfigHeader">
+                        <div>
+                          <p className="eyebrow">Preparar examen</p>
+                          <h2>Configuración para alumnos</h2>
+                          <p>
+                            Define cómo se mostrará y funcionará el examen cuando lo rinda el alumno.
+                          </p>
+                        </div>
+
+                        <button
+                          className="closeExamConfigButton"
+                          onClick={() =>
+                            setExamConfigPanelOpen(false)
+                          }
+                        >
+                          ✕ Cerrar
+                        </button>
+                      </div>
+
+                      <div className="examReadinessGrid">
+                        <div
+                          className={
+                            missingSavedQuestionCount === 0
+                              ? "readinessCard ok"
+                              : "readinessCard warning"
+                          }
+                        >
+                          <strong>{savedQuestions.length}</strong>
+                          <span>preguntas guardadas</span>
+                          {missingSavedQuestionCount > 0 && (
+                            <small>
+                              Faltan {missingSavedQuestionCount} por guardar
+                            </small>
+                          )}
+                        </div>
+
+                        <div
+                          className={
+                            pendingKeyCount === 0
+                              ? "readinessCard ok"
+                              : "readinessCard warning"
+                          }
+                        >
+                          <strong>
+                            {answeredKeyCount}/{savedQuestions.length}
+                          </strong>
+                          <span>claves completas</span>
+                          {pendingKeyCount > 0 && (
+                            <small>
+                              Faltan {pendingKeyCount} respuestas
+                            </small>
+                          )}
+                        </div>
+
+                        <div className="readinessCard ok">
+                          <strong>{savedContexts.length}</strong>
+                          <span>lecturas vinculables</span>
+                          <small>Opcional según el examen</small>
+                        </div>
+                      </div>
+
+                      <div className="examConfigForm">
+                        <label className="examConfigField full">
+                          <span>Nombre del examen</span>
+                          <input
+                            value={examConfig.title}
+                            onChange={(event) =>
+                              updateExamConfigField(
+                                "title",
+                                event.target.value
+                              )
+                            }
+                            placeholder="Ej. Simulacro UNMSM 2026-I"
+                          />
+                        </label>
+
+                        <label className="examConfigField">
+                          <span>Duración (minutos)</span>
+                          <input
+                            type="number"
+                            min="0"
+                            step="5"
+                            value={examConfig.durationMinutes}
+                            onChange={(event) =>
+                              updateExamConfigField(
+                                "durationMinutes",
+                                event.target.value
+                              )
+                            }
+                          />
+                          <small>
+                            Usa 0 para examen sin límite de tiempo.
+                          </small>
+                        </label>
+
+                        <label className="examConfigField">
+                          <span>Orden de preguntas</span>
+                          <select
+                            value={examConfig.questionOrder}
+                            onChange={(event) =>
+                              updateExamConfigField(
+                                "questionOrder",
+                                event.target.value
+                              )
+                            }
+                          >
+                            <option value="normal">
+                              Orden original
+                            </option>
+                            <option value="random">
+                              Orden aleatorio
+                            </option>
+                          </select>
+                        </label>
+
+                        <label className="examToggleCard">
+                          <input
+                            type="checkbox"
+                            checked={examConfig.allowBack}
+                            onChange={(event) =>
+                              updateExamConfigField(
+                                "allowBack",
+                                event.target.checked
+                              )
+                            }
+                          />
+                          <div>
+                            <strong>Permitir volver atrás</strong>
+                            <span>
+                              El alumno podrá regresar a preguntas anteriores.
+                            </span>
+                          </div>
+                        </label>
+
+                        <label className="examToggleCard">
+                          <input
+                            type="checkbox"
+                            checked={examConfig.showResults}
+                            onChange={(event) =>
+                              updateExamConfigField(
+                                "showResults",
+                                event.target.checked
+                              )
+                            }
+                          />
+                          <div>
+                            <strong>
+                              Mostrar resultado al finalizar
+                            </strong>
+                            <span>
+                              La corrección se hará localmente con la clave guardada.
+                            </span>
+                          </div>
+                        </label>
+
+                        <label className="examConfigField full">
+                          <span>Indicaciones para el alumno</span>
+                          <textarea
+                            rows="4"
+                            value={examConfig.instructions}
+                            onChange={(event) =>
+                              updateExamConfigField(
+                                "instructions",
+                                event.target.value
+                              )
+                            }
+                            placeholder="Indicaciones antes de comenzar..."
+                          />
+                        </label>
+                      </div>
+
+                      <div className="examConfigFooter">
+                        <div className="examConfigState">
+                          {examConfigDirty ? (
+                            <span className="pending">
+                              ● Cambios sin guardar
+                            </span>
+                          ) : (
+                            <span className="saved">
+                              ✓ Configuración guardada
+                            </span>
+                          )}
+
+                          {examConfigSavedAt && !examConfigDirty && (
+                            <small>
+                              Guardado localmente en este navegador
+                            </small>
+                          )}
+                        </div>
+
+                        <div className="examConfigFooterActions">
+                          <button
+                            className="secondaryCloseConfigButton"
+                            onClick={() =>
+                              setExamConfigPanelOpen(false)
+                            }
+                          >
+                            Cerrar
+                          </button>
+
+                          <button
+                            className="saveExamConfigButton"
+                            onClick={saveExamConfiguration}
+                            disabled={!examConfigDirty}
+                          >
+                            ✓ Guardar configuración
+                          </button>
+                        </div>
+                      </div>
+
+                      {!examReadyForStudents && (
+                        <div className="examConfigWarning">
+                          <strong>
+                            Antes de crear la pantalla del alumno:
+                          </strong>
+                          <span>
+                            {missingSavedQuestionCount > 0
+                              ? ` guarda las ${missingSavedQuestionCount} pregunta(s) que faltan.`
+                              : ""}
+                            {pendingKeyCount > 0
+                              ? ` completa ${pendingKeyCount} respuesta(s) correcta(s).`
+                              : ""}
+                          </span>
+                        </div>
+                      )}
+
+                      {examReadyForStudents && (
+                        <div className="examConfigReady">
+                          <strong>✓ Examen preparado</strong>
+                          <span>
+                            Ya tenemos preguntas, clave y configuración.
+                          </span>
+                        </div>
+                      )}
+                    </section>
+                  )}
+                </>
+              )}
+
+
+              {(savedQuestions.length > 0 || savedContexts.length > 0) && (
+                <section className="backupSection">
+                  <div className="backupSectionHeader">
+                    <div>
+                      <p className="eyebrow">Respaldo portátil</p>
+                      <h2>Guardar una copia del examen</h2>
+                      <p>
+                        Incluye recortes, opciones, clave y lecturas. No incluye el PDF original para mantener el archivo más ligero.
+                      </p>
+                    </div>
+
+                    <span className="freeBadge">100% local</span>
+                  </div>
+
+                  <div className="backupStats">
+                    <div>
+                      <strong>{savedQuestions.length}</strong>
+                      <span>preguntas</span>
+                    </div>
+                    <div>
+                      <strong>{savedContexts.length}</strong>
+                      <span>lecturas</span>
+                    </div>
+                    <div>
+                      <strong>{answeredKeyCount}</strong>
+                      <span>claves</span>
+                    </div>
+                  </div>
+
+                  <div className="backupSectionActions">
+                    <button
+                      className="backupMainButton"
+                      onClick={exportExamBackup}
+                      disabled={backupBusy}
+                    >
+                      {backupBusy && backupAction === "export"
+                        ? `Preparando ${backupProgress.current}/${backupProgress.total}`
+                        : "↓ Exportar archivo .copacabana"}
+                    </button>
+
+                    <label className="backupSecondaryButton">
+                      ↑ Restaurar respaldo
+                      <input
+                        type="file"
+                        accept=".copacabana,application/json,application/gzip,application/octet-stream"
+                        onChange={importExamBackup}
+                        hidden
+                      />
+                    </label>
+                  </div>
+
+                  {backupBusy && backupProgress.total > 0 && (
+                    <div className="backupProgressTrack">
+                      <span
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            (backupProgress.current / backupProgress.total) * 100
+                          )}%`
+                        }}
+                      />
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {savedQuestions.length > 0 && (
+                <section className="answerKeySection">
+                  <div className="answerKeyHeader">
+                    <div>
+                      <p className="eyebrow">Clave del examen</p>
+                      <h2>Respuestas correctas</h2>
+                      <p>
+                        Marca A–E. Cada cambio se guarda automáticamente en este navegador.
+                      </p>
+                    </div>
+
+                    <div className="answerKeySummary">
+                      <strong>
+                        {answeredKeyCount}/{savedQuestions.length}
+                      </strong>
+                      <span>completadas</span>
+                    </div>
+                  </div>
+
+                  <div
+                    className={
+                      answerKeyOpen
+                        ? "answerKeyToolbar"
+                        : "answerKeyToolbar collapsed"
+                    }
+                  >
+                    {answerKeyOpen && (
+                      <div className="answerKeyFilters">
+                        {[
+                          ["all", `Todas (${savedQuestions.length})`],
+                          ["pending", `Pendientes (${pendingKeyCount})`],
+                          ["answered", `Completas (${answeredKeyCount})`]
+                        ].map(([value, label]) => (
+                          <button
+                            key={value}
+                            className={
+                              answerKeyFilter === value
+                                ? "answerKeyFilter active"
+                                : "answerKeyFilter"
+                            }
+                            onClick={() => setAnswerKeyFilter(value)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <button
+                      className="answerKeyToggle"
+                      onClick={() =>
+                        setAnswerKeyOpen((current) => !current)
+                      }
+                    >
+                      {answerKeyOpen ? "Ocultar clave" : "Mostrar clave"}
+                    </button>
+                  </div>
+
+                  {answerKeyOpen && (
+                    <>
+                      {filteredAnswerKeyQuestions.length > 0 ? (
+                        <div className="answerKeyGrid">
+                          {filteredAnswerKeyQuestions.map((question) => (
+                            <div
+                              className={
+                                question.correctAnswer
+                                  ? "answerKeyRow completed"
+                                  : "answerKeyRow"
+                              }
+                              key={question.id}
+                            >
+                              <div className="answerQuestionNumber">
+                                <span>Pregunta</span>
+                                <strong>{question.questionNumber}</strong>
+                              </div>
+
+                              <div className="answerLetters">
+                                {["A", "B", "C", "D", "E"].map(
+                                  (letter) => (
+                                    <button
+                                      key={letter}
+                                      type="button"
+                                      disabled={
+                                        answerSavingId === question.id
+                                      }
+                                      className={
+                                        question.correctAnswer === letter
+                                          ? "answerLetter active"
+                                          : "answerLetter"
+                                      }
+                                      onClick={() =>
+                                        setSavedQuestionAnswer(
+                                          question,
+                                          letter
+                                        )
+                                      }
+                                      title={`Pregunta ${question.questionNumber}: ${letter}`}
+                                    >
+                                      {letter}
+                                    </button>
+                                  )
+                                )}
+                              </div>
+
+                              <div className="answerStatus">
+                                {answerSavingId === question.id ? (
+                                  <span>Guardando…</span>
+                                ) : question.correctAnswer ? (
+                                  <strong>
+                                    ✓ {question.correctAnswer}
+                                  </strong>
+                                ) : (
+                                  <span>Pendiente</span>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="answerKeyEmpty">
+                          {answerKeyFilter === "pending"
+                            ? "No quedan respuestas pendientes."
+                            : "No hay preguntas en este filtro."}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </section>
+              )}
+
+              <section
+                className={
+                  bankOpen
+                    ? "savedSection"
+                    : "savedSection collapsed"
+                }
+              >
+                <div className="savedHeader">
+                  <div>
+                    <p className="eyebrow">Banco local</p>
+                    <h2>Preguntas guardadas</h2>
+                  </div>
+
+                  <div className="savedHeaderActions">
+                    <span>{savedQuestions.length} en este PDF</span>
+
+                    <button
+                      className="bankToggle"
+                      onClick={() =>
+                        setBankOpen((current) => !current)
+                      }
+                    >
+                      {bankOpen
+                        ? "Ocultar banco"
+                        : "Mostrar banco"}
+                    </button>
+                  </div>
+                </div>
+
+                {bankOpen && (
+                  <>
+                    {savedQuestions.length === 0 ? (
+                      <div className="emptySaved">
+                        Todavía no has aprobado ninguna pregunta.
+                      </div>
+                    ) : (
+                      <div className="savedGrid">
+                        {savedQuestions.map((question) => (
+                          <article className="savedCard" key={question.id}>
+                            <div className="savedThumb">
+                              <img
+                                src={question.imageUrl}
+                                alt={`Pregunta ${question.questionNumber}`}
+                              />
+                            </div>
+
+                            <div className="savedMeta">
+                              <strong>Pregunta {question.questionNumber}</strong>
+                              <span>Página {question.pageNumber}</span>
+                              {question.alternatives?.length > 0 && (
+                                <span className="savedAltCount">
+                                  {question.alternatives.length} alternativa(s) detectada(s)
+                                </span>
+                              )}
+
+                              <span
+                                className={
+                                  question.correctAnswer
+                                    ? "savedAnswerBadge ready"
+                                    : "savedAnswerBadge pending"
+                                }
+                              >
+                                {question.correctAnswer
+                                  ? `Clave: ${question.correctAnswer}`
+                                  : "Clave pendiente"}
+                              </span>
+
+                              <select
+                                className="miniContextSelect"
+                                value={question.contextId || ""}
+                                onChange={(e) =>
+                                  changeSavedQuestionContext(
+                                    question,
+                                    e.target.value
+                                  )
+                                }
+                              >
+                                <option value="">Sin lectura</option>
+                                {savedContexts.map((context) => (
+                                  <option key={context.id} value={context.id}>
+                                    {context.title}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div className="savedActions">
+                              <button onClick={() => renameSaved(question)}>
+                                Editar N.º
+                              </button>
+                              <button
+                                className="deleteMini"
+                                onClick={() => removeSaved(question)}
+                              >
+                                Eliminar
+                              </button>
+                            </div>
+                          </article>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+            </>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")).render(<App />);
