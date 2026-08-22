@@ -1,0 +1,740 @@
+.portalPage,.portalStudentShell{min-height:100vh;background:#f4f7fb;color:#0b2445}
+.portalHeader,.portalStudentTopbar{min-height:82px;display:flex;align-items:center;justify-content:space-between;gap:18px;padding:12px clamp(18px,4vw,52px);background:#061d3a;color:#fff;border-bottom:1px solid rgba(214,169,43,.55)}
+.portalBrand{display:flex;align-items:center;gap:12px}.portalBrand img{width:52px;height:52px;object-fit:contain}.portalBrand strong,.portalBrand span{display:block}.portalBrand strong{font-size:15px}.portalBrand span{margin-top:3px;color:#b9c6d5;font-size:10px}.portalBrand.compact img{width:44px;height:44px}
+.portalHeader>button,.portalStudentTopbar>button{border:1px solid rgba(255,255,255,.16);border-radius:9px;background:rgba(255,255,255,.06);color:#fff;padding:9px 12px;font-size:10px;font-weight:800;cursor:pointer}
+.portalMain{width:min(1180px,calc(100% - 32px));margin:0 auto;padding:58px 0;display:grid;grid-template-columns:minmax(0,.9fr) minmax(520px,1.1fr);gap:38px;align-items:center}.portalIntro>p,.portalAccessHeading>p,.portalLoginHeading>p,.portalStudentWelcome p,.portalCourseAreaHeading p,.portalCourseHero p,.portalCourseModule>div:first-child p{margin:0;color:#a77800;font-size:10px;font-weight:900;text-transform:uppercase;letter-spacing:.08em}.portalIntro h1{margin:12px 0 15px;color:#082448;font-size:clamp(38px,5vw,66px);line-height:1.02;letter-spacing:-.045em}.portalIntro>span{display:block;max-width:560px;color:#6f7e91;font-size:14px;line-height:1.65}
+.portalAccessPanel{padding:22px;border:1px solid #dce4ed;border-radius:21px;background:#fff;box-shadow:0 22px 65px rgba(7,30,58,.08)}.portalAccessHeading h2,.portalLoginHeading h2{margin:4px 0 4px;font-size:24px}.portalAccessHeading>span,.portalLoginHeading>span{color:#7b8999;font-size:11px}.portalAccessGrid{display:grid;gap:10px;margin-top:18px}.portalRoleCard{width:100%;display:grid;grid-template-columns:54px minmax(0,1fr) auto;gap:13px;align-items:center;border:1px solid #dfe6ed;border-radius:14px;background:#fff;padding:14px;text-align:left;cursor:pointer;transition:.16s ease}.portalRoleCard:hover{transform:translateY(-1px);border-color:#d2aa38;box-shadow:0 9px 24px rgba(8,31,59,.06)}.portalRoleIcon{width:50px;height:50px;display:grid;place-items:center;border-radius:13px;background:#09284c;color:#efc14a}.portalRoleIcon span{font-size:13px;font-weight:900}.portalRoleCard p{margin:0;color:#9b7b29;font-size:9px;font-weight:900;text-transform:uppercase}.portalRoleCard h2{margin:2px 0 4px;font-size:16px}.portalRoleCard div>span{color:#738195;font-size:10px;line-height:1.45}.portalRoleCard>b{color:#173758;font-size:10px;white-space:nowrap}
+.portalLoginCard{position:relative}.portalBack{border:0;background:transparent;color:#5c6d82;padding:0 0 12px;font-size:10px;font-weight:800;cursor:pointer}.portalLoginCard form{display:grid;gap:12px;margin-top:18px}.portalLoginCard label span{display:block;margin-bottom:6px;color:#34465c;font-size:10px;font-weight:800}.portalLoginCard input{width:100%;border:1px solid #d6dee7;border-radius:10px;padding:12px 13px;outline:none;color:#17304e}.portalLoginCard input:focus{border-color:#d2a72e;box-shadow:0 0 0 3px rgba(210,167,46,.1)}.portalLoginSubmit{border:0;border-radius:10px;background:#09284c;color:#fff;padding:12px 14px;font-weight:900;cursor:pointer}.portalLoginSubmit:disabled{opacity:.55}.portalLoginError{padding:9px 11px;border:1px solid #edc2c2;border-radius:9px;background:#fff5f5;color:#9d3d3d;font-size:10px}.portalModeNotice{margin-top:14px;padding:10px 11px;border:1px solid #e7d69f;border-radius:10px;background:#fff9e9}.portalModeNotice strong,.portalModeNotice span{display:block}.portalModeNotice strong{color:#725400;font-size:10px}.portalModeNotice span{margin-top:3px;color:#8a7650;font-size:9px;line-height:1.45}.portalFooter{display:flex;justify-content:space-between;gap:12px;width:min(1180px,calc(100% - 32px));margin:0 auto;padding:14px 0 24px;color:#8995a4;font-size:9px}
+.portalStudentTopbar{position:sticky;top:0;z-index:20}.portalStudentMain,.portalCourseView{width:min(1320px,calc(100% - 28px));margin:0 auto;padding:26px 0 52px}.portalStudentWelcome{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:22px;border:1px solid #dfe6ed;border-radius:17px;background:#fff;box-shadow:0 10px 32px rgba(8,31,59,.04)}.portalStudentWelcome h1{margin:3px 0 5px;font-size:28px}.portalStudentWelcome>div>span{color:#7a8797;font-size:10px}.portalStudentWelcomeMark{min-width:84px;padding:11px 13px;border-radius:12px;background:#09284c;color:#fff;text-align:center}.portalStudentWelcomeMark span,.portalStudentWelcomeMark small{display:block}.portalStudentWelcomeMark span{font-size:23px;font-weight:900}.portalStudentWelcomeMark small{margin-top:2px;color:#b8c5d2;font-size:9px}.portalCourseArea{margin-top:23px}.portalCourseAreaHeading h2{margin:3px 0 10px;font-size:18px}.portalCourseGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.portalCourseCard{display:grid;grid-template-columns:48px minmax(0,1fr) auto;gap:11px;align-items:center;border:1px solid #dfe6ed;border-radius:13px;background:#fff;padding:13px;text-align:left;cursor:pointer;transition:.15s ease}.portalCourseCard:hover{border-color:#d4ad3b;transform:translateY(-1px);box-shadow:0 8px 22px rgba(8,31,59,.05)}.portalCourseGlyph{position:relative;width:45px;height:45px;display:grid;place-items:center;border-radius:12px;background:#eef3f8;color:#09284c;overflow:hidden}.portalCourseGlyph span{position:relative;z-index:2;font-size:11px;font-weight:900}.portalCourseGlyph i{position:absolute;right:-10px;bottom:-15px;width:31px;height:31px;border:7px solid rgba(210,166,41,.42);border-radius:50%}.portalCourseCardText h3{margin:0 0 6px;font-size:13px}.portalCourseCardText>div{display:flex;gap:7px;flex-wrap:wrap}.portalCourseCardText span{color:#8793a2;font-size:8px}.portalCourseCard>b{color:#b3850b}.portalCoursesLoading,.portalTinyStatus{margin-top:18px;padding:20px;border:1px dashed #cdd6e0;border-radius:12px;color:#7f8c9c;text-align:center;font-size:11px}
+.portalCourseBack{border:1px solid #d8e0e9;border-radius:9px;background:#fff;color:#4f6075;padding:8px 11px;font-size:10px;font-weight:800;cursor:pointer}.portalCourseHero{display:flex;align-items:center;gap:15px;margin-top:12px;padding:20px;border:1px solid #dfe6ed;border-radius:16px;background:#fff}.portalCourseHero .portalCourseGlyph{width:62px;height:62px}.portalCourseHero h1{margin:3px 0 4px;font-size:28px}.portalCourseHero>div>span{color:#788698;font-size:11px}.portalCourseColumns{display:grid;grid-template-columns:repeat(3,1fr);gap:11px;margin-top:14px}.portalCourseModule{min-height:240px;padding:15px;border:1px solid #dfe6ed;border-radius:14px;background:#fff}.portalCourseModule h2{margin:2px 0 0;font-size:17px}.portalCourseEmpty{height:165px;display:grid;place-items:center;align-content:center;text-align:center;color:#8290a1}.portalCourseEmpty>span{font-size:22px;color:#c0c9d3}.portalCourseEmpty strong{margin-top:5px;color:#5e6e82;font-size:11px}.portalCourseEmpty p{margin:4px 0 0;max-width:190px;font-size:9px;line-height:1.45}
+@media(max-width:980px){.portalMain{grid-template-columns:1fr;padding-top:34px}.portalCourseGrid{grid-template-columns:repeat(2,minmax(0,1fr))}.portalCourseColumns{grid-template-columns:1fr}}
+@media(max-width:650px){.portalHeader,.portalStudentTopbar{min-height:70px;padding:9px 12px}.portalBrand img{width:43px;height:43px}.portalBrand strong{font-size:11px}.portalBrand span{font-size:8px}.portalHeader>button{display:none}.portalMain{width:calc(100% - 20px);padding:24px 0;gap:22px}.portalIntro h1{font-size:38px}.portalIntro>span{font-size:12px}.portalAccessPanel{padding:15px}.portalRoleCard{grid-template-columns:46px 1fr}.portalRoleCard>b{grid-column:2}.portalRoleIcon{width:44px;height:44px}.portalFooter{width:calc(100% - 20px);flex-direction:column}.portalStudentMain,.portalCourseView{width:calc(100% - 14px);padding-top:12px}.portalStudentWelcome{align-items:flex-start;padding:16px}.portalStudentWelcome h1{font-size:23px}.portalCourseGrid{grid-template-columns:1fr}.portalCourseHero{padding:15px}.portalCourseHero h1{font-size:22px}.portalCourseCardText span{font-size:8px}}
+
+.portalRoleCard.admin .portalRoleIcon{background:#6b4d00;color:#ffe29a}
+.portalModeNotice.real{border-color:#cde4d4;background:#f2faf5}
+.portalModeNotice.real strong{color:#216d43}
+.portalModeNotice.real span{color:#5f7e6c}
+.portalAdminMain{width:min(1180px,calc(100% - 28px));margin:0 auto;padding:28px 0 54px}
+.portalAdminWelcome{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:22px;border:1px solid #dfe6ed;border-radius:17px;background:#fff;box-shadow:0 10px 32px rgba(8,31,59,.04)}
+.portalAdminWelcome p{margin:0;color:#a77800;font-size:10px;font-weight:900;text-transform:uppercase;letter-spacing:.08em}
+.portalAdminWelcome h1{margin:3px 0 5px;font-size:28px}
+.portalAdminWelcome>div>span{color:#7a8797;font-size:10px}
+.portalAdminStatus{min-width:104px;padding:11px 13px;border-radius:12px;background:#09284c;color:#fff;text-align:center}
+.portalAdminStatus span,.portalAdminStatus strong{display:block}
+.portalAdminStatus span{color:#b8c5d2;font-size:9px;text-transform:uppercase;letter-spacing:.08em}
+.portalAdminStatus strong{margin-top:3px;font-size:14px}
+.portalAdminWarning{display:flex;justify-content:space-between;gap:12px;margin-top:12px;padding:12px 14px;border:1px solid #ead79d;border-radius:11px;background:#fff9e9}
+.portalAdminWarning strong{color:#765900;font-size:11px}
+.portalAdminWarning span{color:#856f3d;font-size:10px;line-height:1.45;text-align:right}
+.portalAdminGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px;margin-top:16px}
+.portalAdminCard{min-height:155px;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;border:1px solid #dfe6ed;border-radius:14px;background:#fff;padding:16px;text-align:left;cursor:pointer;transition:.15s ease}
+.portalAdminCard:hover{border-color:#d4ad3b;transform:translateY(-1px);box-shadow:0 8px 22px rgba(8,31,59,.05)}
+.portalAdminCard p{margin:0;color:#a77800;font-size:9px;font-weight:900;text-transform:uppercase;letter-spacing:.08em}
+.portalAdminCard h2{margin:4px 0 6px;font-size:18px}
+.portalAdminCard span{display:block;color:#788698;font-size:10px;line-height:1.5}
+.portalAdminCard b{min-width:36px;height:36px;display:grid;place-items:center;border-radius:10px;background:#eef3f8;color:#09284c;font-size:12px}
+.portalAdminNext{margin-top:14px;padding:13px 15px;border:1px solid #dfe6ed;border-radius:11px;background:#fff}
+.portalAdminNext strong,.portalAdminNext span{display:block}
+.portalAdminNext strong{font-size:11px;color:#233c59}
+.portalAdminNext span{margin-top:4px;color:#788698;font-size:10px;line-height:1.5}
+@media(max-width:980px){.portalAdminGrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:650px){.portalAdminMain{width:calc(100% - 14px);padding-top:12px}.portalAdminWelcome{align-items:flex-start;padding:16px}.portalAdminWelcome h1{font-size:23px}.portalAdminWarning{flex-direction:column}.portalAdminWarning span{text-align:left}.portalAdminGrid{grid-template-columns:1fr}}
+
+
+/* V24 · Cambio obligatorio de contraseña */
+.portalPasswordMain{
+  width:min(620px,calc(100% - 28px));
+  margin:0 auto;
+  padding:54px 0;
+}
+.portalPasswordCard{
+  padding:26px;
+  border:1px solid #dce4ed;
+  border-radius:19px;
+  background:#fff;
+  box-shadow:0 20px 60px rgba(8,31,59,.08);
+}
+.portalPasswordHeading p{
+  margin:0;
+  color:#a77800;
+  font-size:10px;
+  font-weight:900;
+  text-transform:uppercase;
+  letter-spacing:.08em;
+}
+.portalPasswordHeading h1{
+  margin:5px 0 7px;
+  color:#0b294d;
+  font-size:28px;
+}
+.portalPasswordHeading>span{
+  color:#748295;
+  font-size:11px;
+  line-height:1.55;
+}
+.portalPasswordIdentity{
+  margin-top:17px;
+  padding:11px 13px;
+  border:1px solid #dfe6ed;
+  border-radius:11px;
+  background:#f8fafc;
+}
+.portalPasswordIdentity strong,
+.portalPasswordIdentity span{
+  display:block;
+}
+.portalPasswordIdentity strong{
+  color:#263d58;
+  font-size:12px;
+}
+.portalPasswordIdentity span{
+  margin-top:3px;
+  color:#7c8999;
+  font-size:9px;
+}
+.portalPasswordCard form{
+  display:grid;
+  gap:12px;
+  margin-top:17px;
+}
+.portalPasswordCard label>span{
+  display:block;
+  margin-bottom:6px;
+  color:#34465c;
+  font-size:10px;
+  font-weight:800;
+}
+.portalPasswordCard input{
+  width:100%;
+  border:1px solid #d6dee7;
+  border-radius:10px;
+  padding:12px 13px;
+  outline:none;
+  color:#17304e;
+}
+.portalPasswordCard input:focus{
+  border-color:#d2a72e;
+  box-shadow:0 0 0 3px rgba(210,167,46,.1);
+}
+.portalPasswordSecurity{
+  margin-top:14px;
+  padding:11px 13px;
+  border:1px solid #cde4d4;
+  border-radius:10px;
+  background:#f2faf5;
+}
+.portalPasswordSecurity strong,
+.portalPasswordSecurity span{
+  display:block;
+}
+.portalPasswordSecurity strong{
+  color:#216d43;
+  font-size:10px;
+}
+.portalPasswordSecurity span{
+  margin-top:3px;
+  color:#607d6c;
+  font-size:9px;
+  line-height:1.5;
+}
+@media(max-width:650px){
+  .portalPasswordMain{
+    width:calc(100% - 14px);
+    padding:18px 0;
+  }
+  .portalPasswordCard{
+    padding:18px;
+  }
+  .portalPasswordHeading h1{
+    font-size:23px;
+  }
+}
+
+/* V25 · Gestión administrativa de alumnos */
+.portalAdminCard.enabled{
+  cursor:pointer;
+  border-color:#d9bd68;
+  box-shadow:0 10px 28px rgba(15,45,82,.06);
+}
+.portalAdminCard.enabled:hover{
+  transform:translateY(-2px);
+  border-color:#c99b1a;
+  box-shadow:0 16px 34px rgba(15,45,82,.1);
+}
+.portalStudentsMain{
+  width:min(1380px,calc(100% - 34px));
+  margin:0 auto;
+  padding:24px 0 54px;
+}
+.portalStudentsTopline{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  margin-bottom:12px;
+}
+.portalPrimarySmall{
+  border:1px solid #0b315b;
+  border-radius:10px;
+  background:#0b315b;
+  color:#fff;
+  padding:10px 15px;
+  font-size:11px;
+  font-weight:800;
+  cursor:pointer;
+}
+.portalStudentsHero{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:22px;
+  padding:24px;
+  border:1px solid #dce4ed;
+  border-radius:18px;
+  background:#fff;
+}
+.portalStudentsHero p,
+.portalStudentFormHeading p{
+  margin:0;
+  color:#a77800;
+  font-size:10px;
+  font-weight:900;
+  text-transform:uppercase;
+  letter-spacing:.07em;
+}
+.portalStudentsHero h1{
+  margin:5px 0;
+  color:#0b294d;
+  font-size:30px;
+}
+.portalStudentsHero>div>span{
+  color:#728095;
+  font-size:11px;
+}
+.portalStudentStats{
+  display:flex;
+  gap:10px;
+}
+.portalStudentStats>div{
+  min-width:78px;
+  padding:12px 14px;
+  border:1px solid #e0e6ed;
+  border-radius:12px;
+  background:#f8fafc;
+  text-align:center;
+}
+.portalStudentStats strong,
+.portalStudentStats span{
+  display:block;
+}
+.portalStudentStats strong{
+  color:#0b315b;
+  font-size:20px;
+}
+.portalStudentStats span{
+  margin-top:2px;
+  color:#8490a0;
+  font-size:9px;
+  font-weight:700;
+}
+.portalSuccessNotice{
+  margin-top:12px;
+  padding:11px 14px;
+  border:1px solid #bfe0cb;
+  border-radius:10px;
+  background:#f2faf5;
+  color:#216d43;
+  font-size:10px;
+  font-weight:700;
+}
+.portalWideError{
+  margin-top:12px;
+}
+.portalStudentFormCard{
+  margin-top:14px;
+  padding:20px;
+  border:1px solid #d9e1e9;
+  border-radius:16px;
+  background:#fff;
+}
+.portalStudentFormHeading{
+  display:flex;
+  justify-content:space-between;
+  align-items:flex-start;
+  gap:18px;
+  padding-bottom:15px;
+  border-bottom:1px solid #edf0f4;
+}
+.portalStudentFormHeading h2{
+  margin:4px 0 5px;
+  color:#0b294d;
+  font-size:21px;
+}
+.portalStudentFormHeading span{
+  color:#788598;
+  font-size:10px;
+}
+.portalStudentFormHeading>button{
+  border:1px solid #dce3ea;
+  border-radius:9px;
+  background:#fff;
+  color:#42546a;
+  padding:8px 11px;
+  cursor:pointer;
+}
+.portalStudentForm{
+  display:grid;
+  grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:12px;
+  margin-top:15px;
+}
+.portalStudentForm label>span{
+  display:block;
+  margin-bottom:6px;
+  color:#34465c;
+  font-size:10px;
+  font-weight:800;
+}
+.portalStudentForm input,
+.portalStudentForm select,
+.portalStudentsTools>input{
+  width:100%;
+  border:1px solid #d6dee7;
+  border-radius:10px;
+  background:#fff;
+  padding:11px 12px;
+  color:#17304e;
+  outline:none;
+}
+.portalStudentForm input:focus,
+.portalStudentForm select:focus,
+.portalStudentsTools>input:focus{
+  border-color:#d2a72e;
+  box-shadow:0 0 0 3px rgba(210,167,46,.09);
+}
+.portalStudentFormActions{
+  grid-column:1/-1;
+  display:flex;
+  justify-content:flex-end;
+  gap:9px;
+  padding-top:2px;
+}
+.portalStudentFormActions>button:first-child{
+  border:1px solid #d8e0e8;
+  border-radius:10px;
+  background:#fff;
+  color:#45566a;
+  padding:10px 15px;
+  cursor:pointer;
+}
+.portalStudentFormActions .portalLoginSubmit{
+  width:auto;
+  min-width:150px;
+  margin:0;
+  padding:10px 16px;
+}
+.portalStudentsTools{
+  display:grid;
+  grid-template-columns:minmax(260px,1fr) auto;
+  gap:12px;
+  align-items:center;
+  margin-top:14px;
+  padding:12px;
+  border:1px solid #dfe6ed;
+  border-radius:13px;
+  background:#fff;
+}
+.portalFilterTabs{
+  display:flex;
+  gap:6px;
+}
+.portalFilterTabs button{
+  border:1px solid #dfe5ec;
+  border-radius:9px;
+  background:#f8fafc;
+  color:#657387;
+  padding:9px 12px;
+  font-size:9px;
+  font-weight:800;
+  cursor:pointer;
+}
+.portalFilterTabs button.active{
+  border-color:#0b315b;
+  background:#0b315b;
+  color:#fff;
+}
+.portalStudentsList{
+  display:grid;
+  gap:9px;
+  margin-top:12px;
+}
+.portalStudentRow{
+  display:grid;
+  grid-template-columns:48px minmax(210px,1.3fr) minmax(150px,.8fr) 80px auto;
+  gap:13px;
+  align-items:center;
+  padding:13px 14px;
+  border:1px solid #dfe5ec;
+  border-radius:13px;
+  background:#fff;
+}
+.portalStudentAvatar{
+  width:43px;
+  height:43px;
+  display:grid;
+  place-items:center;
+  border-radius:12px;
+  background:#edf3f8;
+  color:#0b315b;
+  font-size:12px;
+  font-weight:900;
+}
+.portalStudentIdentity strong,
+.portalStudentIdentity span,
+.portalStudentGroup strong,
+.portalStudentGroup span{
+  display:block;
+}
+.portalStudentIdentity strong{
+  color:#17304e;
+  font-size:12px;
+}
+.portalStudentIdentity span{
+  margin-top:3px;
+  color:#8995a4;
+  font-size:9px;
+}
+.portalStudentGroup span{
+  color:#9a7a20;
+  font-size:8px;
+  font-weight:900;
+  text-transform:uppercase;
+}
+.portalStudentGroup strong{
+  margin-top:3px;
+  color:#43546a;
+  font-size:10px;
+}
+.portalStudentState{
+  justify-self:start;
+  border-radius:999px;
+  padding:6px 9px;
+  font-size:8px;
+  font-weight:900;
+  text-transform:uppercase;
+}
+.portalStudentState.active{
+  background:#edf8f1;
+  color:#277a49;
+}
+.portalStudentState.inactive{
+  background:#f5f1f1;
+  color:#9c5050;
+}
+.portalStudentActions{
+  display:flex;
+  justify-content:flex-end;
+  gap:5px;
+}
+.portalStudentActions button{
+  border:1px solid #dce3ea;
+  border-radius:8px;
+  background:#fff;
+  color:#3f536a;
+  padding:7px 9px;
+  font-size:8px;
+  font-weight:800;
+  cursor:pointer;
+  white-space:nowrap;
+}
+.portalStudentActions .dangerGhost{
+  border-color:#ecd6d6;
+  color:#9b4b4b;
+}
+.portalStudentsEmpty{
+  display:grid;
+  place-items:center;
+  min-height:180px;
+  border:1px dashed #d8e0e8;
+  border-radius:14px;
+  background:#fff;
+  text-align:center;
+  padding:25px;
+}
+.portalStudentsEmpty strong,
+.portalStudentsEmpty span{
+  display:block;
+}
+.portalStudentsEmpty strong{
+  color:#344a63;
+  font-size:12px;
+}
+.portalStudentsEmpty span{
+  margin-top:5px;
+  color:#8a96a5;
+  font-size:10px;
+}
+@media(max-width:980px){
+  .portalStudentForm{
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
+  .portalStudentRow{
+    grid-template-columns:46px 1fr 110px;
+  }
+  .portalStudentGroup{
+    grid-column:2/3;
+  }
+  .portalStudentState{
+    grid-column:3/4;
+    grid-row:1/2;
+  }
+  .portalStudentActions{
+    grid-column:2/4;
+    justify-content:flex-start;
+    flex-wrap:wrap;
+  }
+}
+@media(max-width:650px){
+  .portalStudentsMain{
+    width:calc(100% - 14px);
+    padding-top:12px;
+  }
+  .portalStudentsTopline,
+  .portalStudentsHero{
+    align-items:stretch;
+  }
+  .portalStudentsHero{
+    flex-direction:column;
+    padding:17px;
+  }
+  .portalStudentStats{
+    display:grid;
+    grid-template-columns:repeat(3,1fr);
+  }
+  .portalStudentStats>div{
+    min-width:0;
+    padding:10px 7px;
+  }
+  .portalStudentForm{
+    grid-template-columns:1fr;
+  }
+  .portalStudentFormActions{
+    grid-column:1;
+    flex-direction:column-reverse;
+  }
+  .portalStudentFormActions .portalLoginSubmit{
+    width:100%;
+  }
+  .portalStudentsTools{
+    grid-template-columns:1fr;
+  }
+  .portalFilterTabs{
+    overflow-x:auto;
+  }
+  .portalStudentRow{
+    grid-template-columns:42px 1fr auto;
+    padding:12px;
+  }
+  .portalStudentGroup,
+  .portalStudentActions{
+    grid-column:1/-1;
+  }
+  .portalStudentGroup{
+    padding-top:3px;
+    border-top:1px solid #edf0f4;
+  }
+  .portalStudentActions{
+    display:grid;
+    grid-template-columns:1fr 1fr;
+  }
+  .portalStudentActions .dangerGhost{
+    grid-column:1/-1;
+  }
+}
+
+
+/* V26 · Gestión administrativa de profesores */
+.portalTeacherForm{
+  grid-template-columns:1fr 1fr 1fr;
+}
+.portalStudentAvatar.teacher{
+  background:#eef3fb;
+  color:#314f72;
+}
+@media(max-width:900px){
+  .portalTeacherForm{
+    grid-template-columns:1fr;
+  }
+}
+
+
+/* V27 · Asignaciones profesor → curso → grupo */
+.portalAssignmentForm{
+  grid-template-columns:1fr 1fr 1fr;
+}
+.portalAssignmentForm select{
+  width:100%;
+  min-height:46px;
+  border:1px solid #d6dee7;
+  border-radius:10px;
+  padding:10px 12px;
+  background:#fff;
+  color:#17304e;
+  outline:none;
+}
+.portalAssignmentForm select:focus{
+  border-color:#d2a72e;
+  box-shadow:0 0 0 3px rgba(210,167,46,.1);
+}
+.portalAssignmentsList{
+  display:grid;
+  gap:10px;
+}
+.portalAssignmentRow{
+  display:grid;
+  grid-template-columns:minmax(180px,1.4fr) minmax(150px,1fr) minmax(150px,1fr) auto auto;
+  align-items:center;
+  gap:16px;
+  padding:14px 16px;
+  border:1px solid #dfe6ee;
+  border-radius:14px;
+  background:#fff;
+}
+.portalAssignmentTeacher span,
+.portalAssignmentCourse span,
+.portalAssignmentGroup span{
+  display:block;
+  margin-bottom:3px;
+  color:#a77800;
+  font-size:8px;
+  font-weight:900;
+  letter-spacing:.06em;
+  text-transform:uppercase;
+}
+.portalAssignmentTeacher strong,
+.portalAssignmentCourse strong,
+.portalAssignmentGroup strong{
+  display:block;
+  color:#193452;
+  font-size:11px;
+}
+.portalAssignmentTeacher small,
+.portalAssignmentCourse small{
+  display:block;
+  margin-top:3px;
+  color:#8190a1;
+  font-size:8px;
+}
+@media(max-width:1000px){
+  .portalAssignmentRow{
+    grid-template-columns:1fr 1fr;
+  }
+  .portalAssignmentRow .portalStudentActions{
+    grid-column:1/-1;
+  }
+}
+@media(max-width:760px){
+  .portalAssignmentForm{
+    grid-template-columns:1fr;
+  }
+  .portalAssignmentRow{
+    grid-template-columns:1fr;
+  }
+  .portalAssignmentRow .portalStudentActions{
+    grid-column:auto;
+  }
+}
+
+
+/* V31 · Exámenes del alumno */
+.portalStudentError{
+  margin-top:14px;
+  padding:12px 14px;
+  border:1px solid #efcaca;
+  border-radius:11px;
+  background:#fff6f6;
+  color:#9b3d3d;
+  font-size:11px;
+}
+
+.portalCourseCardText span.hasExam{
+  color:#1f7142;
+  font-weight:900;
+}
+
+.portalStudentExamList{
+  display:grid;
+  gap:9px;
+  margin-top:14px;
+}
+
+.portalStudentExamCard{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  padding:12px;
+  border:1px solid #dfe7ee;
+  border-radius:12px;
+  background:#f8fafc;
+}
+
+.portalStudentExamCard>div{
+  min-width:0;
+}
+
+.portalStudentExamCard p{
+  margin:0 0 4px;
+  color:#2d7a4b;
+  font-size:8px;
+  font-weight:900;
+  letter-spacing:.06em;
+  text-transform:uppercase;
+}
+
+.portalStudentExamCard h3{
+  margin:0 0 4px;
+  color:#0b2a50;
+  font-size:12px;
+  line-height:1.3;
+}
+
+.portalStudentExamCard span{
+  color:#8793a1;
+  font-size:8px;
+}
+
+.portalStudentExamCard button{
+  flex:0 0 auto;
+  border:0;
+  border-radius:9px;
+  padding:9px 11px;
+  background:#0a2d55;
+  color:#fff;
+  font-size:9px;
+  font-weight:900;
+  cursor:pointer;
+}
+
+.portalStudentExamCard button:hover{
+  background:#082648;
+}
+
+@media(max-width:650px){
+  .portalStudentExamCard{
+    align-items:stretch;
+    flex-direction:column;
+  }
+
+  .portalStudentExamCard button{
+    width:100%;
+  }
+}
+
+
+/* V32 · examen entregado */
+.portalStudentExamCard button.submitted{
+  background:#e8f4ec;
+  color:#287046;
+  cursor:default;
+}

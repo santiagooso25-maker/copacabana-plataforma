@@ -17,8 +17,18 @@ import {
   updateQuestionNumber
 } from "./db";
 import "./styles.css";
+import StudentExamApp, {
+  buildStudentPackage,
+  openStudentPreview,
+  slugifyExam
+} from "./studentExam";
+import PortalApp from "./portal";
+import { platformService } from "./services/platformService";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
+
+const PORTAL_SESSION_KEY = "copacabana_portal_session_v1";
+const EXAM_TARGET_KEY = "copacabana_exam_target_v1";
 
 
 function normalizePdfText(value = "") {
@@ -1183,6 +1193,273 @@ function persistLocalExamConfig(pdfName, config) {
 }
 
 function App() {
+  const [professorView, setProfessorView] = useState("cropper");
+  const [teacherCourses, setTeacherCourses] = useState([]);
+  const [teacherCoursesLoading, setTeacherCoursesLoading] = useState(false);
+  const [teacherCoursesError, setTeacherCoursesError] = useState("");
+  const [selectedTeacherCourse, setSelectedTeacherCourse] = useState(null);
+  const [teacherResults, setTeacherResults] = useState([]);
+  const [teacherResultsSummary, setTeacherResultsSummary] = useState({
+    total: 0,
+    examenes: 0,
+    promedioNota: 0,
+    promedioPorcentaje: 0
+  });
+  const [teacherResultsLoading, setTeacherResultsLoading] = useState(false);
+  const [teacherResultsError, setTeacherResultsError] = useState("");
+  const [teacherResultsSearch, setTeacherResultsSearch] = useState("");
+  const [teacherResultsCourseFilter, setTeacherResultsCourseFilter] = useState("");
+  const [teacherResultsExamFilter, setTeacherResultsExamFilter] = useState("");
+  const [selectedTeacherResult, setSelectedTeacherResult] = useState(null);
+  const [teacherResultDetail, setTeacherResultDetail] = useState(null);
+  const [teacherResultDetailLoading, setTeacherResultDetailLoading] = useState(false);
+  const [teacherResultDetailError, setTeacherResultDetailError] = useState("");
+
+  const teacherResultCourseOptions = Array.from(
+    new Map(
+      teacherResults.map((item) => [
+        item.idCurso,
+        item.cursoNombre
+      ])
+    ).entries()
+  );
+
+  const teacherResultExamOptions = Array.from(
+    new Map(
+      teacherResults
+        .filter((item) =>
+          !teacherResultsCourseFilter ||
+          item.idCurso === teacherResultsCourseFilter
+        )
+        .map((item) => [
+          item.idExamen,
+          item.examenTitulo
+        ])
+    ).entries()
+  );
+
+  const teacherResultsSearchNormalized =
+    teacherResultsSearch
+      .trim()
+      .toLowerCase();
+
+  const filteredTeacherResults =
+    teacherResults.filter((item) => {
+      const matchesCourse =
+        !teacherResultsCourseFilter ||
+        item.idCurso === teacherResultsCourseFilter;
+
+      const matchesExam =
+        !teacherResultsExamFilter ||
+        item.idExamen === teacherResultsExamFilter;
+
+      const searchable = [
+        item.alumnoNombre,
+        item.dni,
+        item.examenTitulo,
+        item.cursoNombre,
+        item.grupoEtiqueta
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+
+      const matchesSearch =
+        !teacherResultsSearchNormalized ||
+        searchable.includes(
+          teacherResultsSearchNormalized
+        );
+
+      return (
+        matchesCourse &&
+        matchesExam &&
+        matchesSearch
+      );
+    });
+
+  function openTeacherCourse(course) {
+    setSelectedTeacherCourse(course);
+    setProfessorView("courseDetail");
+  }
+
+  function backToTeacherCourses() {
+    setSelectedTeacherCourse(null);
+    setProfessorView("courses");
+  }
+
+  async function openTeacherResultDetail(result) {
+    const session = readPortalSession();
+
+    if (
+      !session ||
+      session.role !== "teacher" ||
+      !session.token
+    ) {
+      setTeacherResultDetailError(
+        "La sesión docente no es válida."
+      );
+      return;
+    }
+
+    setSelectedTeacherResult(result);
+    setTeacherResultDetail(null);
+    setTeacherResultDetailError("");
+    setTeacherResultDetailLoading(true);
+
+    try {
+      const detail =
+        await platformService.getTeacherResultDetail(
+          session,
+          result.id
+        );
+
+      setTeacherResultDetail(detail);
+    } catch (error) {
+      setTeacherResultDetailError(
+        error?.message ||
+          "No se pudo cargar el detalle de la entrega."
+      );
+    } finally {
+      setTeacherResultDetailLoading(false);
+    }
+  }
+
+  function closeTeacherResultDetail() {
+    setSelectedTeacherResult(null);
+    setTeacherResultDetail(null);
+    setTeacherResultDetailError("");
+  }
+
+  async function loadTeacherResults() {
+    const session = readPortalSession();
+
+    if (
+      !session ||
+      session.role !== "teacher" ||
+      !session.token
+    ) {
+      setTeacherResults([]);
+      setTeacherResultsError(
+        "La sesión docente no es válida. Cierra sesión e ingresa nuevamente."
+      );
+      return;
+    }
+
+    setTeacherResultsLoading(true);
+    setTeacherResultsError("");
+
+    try {
+      const data =
+        await platformService.getTeacherResults(
+          session
+        );
+
+      setTeacherResults(
+        data.results || []
+      );
+
+      setTeacherResultsSummary(
+        data.summary || {
+          total: 0,
+          examenes: 0,
+          promedioNota: 0,
+          promedioPorcentaje: 0
+        }
+      );
+    } catch (error) {
+      setTeacherResults([]);
+      setTeacherResultsError(
+        error?.message ||
+          "No se pudieron cargar los resultados."
+      );
+    } finally {
+      setTeacherResultsLoading(false);
+    }
+  }
+
+  async function loadTeacherCourses() {
+    const session = readPortalSession();
+
+    if (
+      !session ||
+      session.role !== "teacher" ||
+      !session.token
+    ) {
+      setTeacherCourses([]);
+      setTeacherCoursesError(
+        "La sesión docente no es válida. Cierra sesión e ingresa nuevamente."
+      );
+      return;
+    }
+
+    setTeacherCoursesLoading(true);
+    setTeacherCoursesError("");
+
+    try {
+      const rows = await platformService.getTeacherCourses(session);
+      setTeacherCourses(rows);
+      return rows;
+    } catch (error) {
+      setTeacherCourses([]);
+      setTeacherCoursesError(
+        error?.message ||
+          "No se pudieron cargar tus cursos."
+      );
+      return [];
+    } finally {
+      setTeacherCoursesLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (professorView === "courses") {
+      loadTeacherCourses();
+    }
+
+    if (professorView === "results") {
+      loadTeacherResults();
+    }
+  }, [professorView]);
+
+  function selectExamTarget(course) {
+    if (!course) {
+      setExamTarget(null);
+      sessionStorage.removeItem(EXAM_TARGET_KEY);
+      return;
+    }
+
+    const target = {
+      idAsignacion: course.idAsignacion,
+      idCurso: course.idCurso,
+      cursoNombre: course.cursoNombre,
+      cursoArea: course.cursoArea,
+      idGradoSeccion: course.idGradoSeccion,
+      grupoEtiqueta: course.grupoEtiqueta,
+      nivel: course.nivel,
+      grado: course.grado,
+      seccion: course.seccion
+    };
+
+    setExamTarget(target);
+    sessionStorage.setItem(
+      EXAM_TARGET_KEY,
+      JSON.stringify(target)
+    );
+  }
+
+  function prepareExamForCourse(course) {
+    selectExamTarget(course);
+    setProfessorView("cropper");
+    setStudentPublishPanelOpen(false);
+
+    window.setTimeout(() => {
+      window.scrollTo({
+        top: 0,
+        behavior: "smooth"
+      });
+    }, 0);
+  }
+
   const [pdf, setPdf] = useState(null);
   const [fileName, setFileName] = useState("");
   const [pageNumber, setPageNumber] = useState(1);
@@ -1215,6 +1492,24 @@ function App() {
   const [examConfigSavedAt, setExamConfigSavedAt] = useState("");
   const [examConfigDirty, setExamConfigDirty] = useState(false);
   const [examConfigPanelOpen, setExamConfigPanelOpen] = useState(false);
+
+  // V21: publicación estática para alumnos en Vercel Free.
+  const [studentPublishPanelOpen, setStudentPublishPanelOpen] = useState(false);
+  const [studentPublishBusy, setStudentPublishBusy] = useState(false);
+  const [studentPublishProgress, setStudentPublishProgress] = useState({
+    current: 0,
+    total: 0,
+    label: ""
+  });
+  const [studentPublishInfo, setStudentPublishInfo] = useState(null);
+  const [examTarget, setExamTarget] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem(EXAM_TARGET_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
 
   const [isDrawing, setIsDrawing] = useState(false);
   const [savedQuestions, setSavedQuestions] = useState([]);
@@ -1434,6 +1729,117 @@ function App() {
     setStatus(
       `Configuración de “${normalized.title}” guardada localmente.`
     );
+  }
+
+  async function createStudentPublication({
+    preview = false
+  } = {}) {
+    if (!fileName || !examReadyForStudents || studentPublishBusy) {
+      return;
+    }
+
+    if (!examTarget?.idAsignacion) {
+      setStatus(
+        "Selecciona el curso y salón al que pertenece este examen antes de publicarlo."
+      );
+      setStudentPublishPanelOpen(true);
+
+      if (!teacherCourses.length) {
+        await loadTeacherCourses();
+      }
+      return;
+    }
+
+    try {
+      setStudentPublishBusy(true);
+      setStudentPublishProgress({
+        current: 0,
+        total: Math.max(1, savedQuestions.length),
+        label: "Preparando examen"
+      });
+
+      const studentPackage = await buildStudentPackage({
+        fileName,
+        examConfig,
+        savedQuestions,
+        savedContexts,
+        onProgress: setStudentPublishProgress
+      });
+
+      if (preview) {
+        openStudentPreview(studentPackage);
+        setStatus(
+          `Vista previa abierta para “${studentPackage.config.title}”.`
+        );
+        return;
+      }
+
+      setStudentPublishProgress({
+        current: Math.max(1, savedQuestions.length),
+        total: Math.max(1, savedQuestions.length),
+        label: "Publicando para alumnos"
+      });
+
+      const session = readPortalSession();
+
+      const answerKey =
+        savedQuestions.map((question) => ({
+          key: `q-${String(
+            question.id
+          )}`,
+          number: String(
+            question.questionNumber
+          ),
+          answer: String(
+            question.correctAnswer || ""
+          ).toUpperCase()
+        }));
+
+      const result = await platformService.publishTeacherExam(
+        session,
+        {
+          assignmentId: examTarget.idAsignacion,
+          studentPackage,
+          answerKey
+        }
+      );
+
+      setStudentPublishInfo({
+        examId: result.examen?.id || "",
+        title:
+          result.examen?.titulo ||
+          studentPackage.config.title,
+        course:
+          result.examen?.cursoNombre ||
+          examTarget.cursoNombre,
+        group:
+          result.examen?.grupoEtiqueta ||
+          examTarget.grupoEtiqueta,
+        publishedAt:
+          result.examen?.fechaPublicacion ||
+          new Date().toISOString(),
+        sizeBytes:
+          result.examen?.tamanoBytes || 0
+      });
+
+      setStatus(
+        `Examen publicado para ${examTarget.cursoNombre} · ${examTarget.grupoEtiqueta}.`
+      );
+    } catch (error) {
+      console.error(error);
+      setStatus(
+        `No se pudo publicar el examen: ${
+          error?.message || "error desconocido"
+        }.`
+      );
+    } finally {
+      setStudentPublishBusy(false);
+      setStudentPublishProgress({
+        current: 0,
+        total: 0,
+        label: ""
+      });
+    }
   }
 
   async function exportExamBackup() {
@@ -4512,27 +4918,736 @@ function App() {
             <span>Colegio · Academia</span>
           </div>
         </div>
-        <button className="backButton">⌂ Regresar al inicio</button>
+        <button
+          className="backButton"
+          onClick={() => {
+            sessionStorage.removeItem(PORTAL_SESSION_KEY);
+            window.location.assign("?modo=portal");
+          }}
+        >
+          ⌂ Cerrar sesión
+        </button>
       </header>
 
       <div className="layout">
         <aside className="sidebar">
           <h3>Panel del profesor</h3>
           <button>⌂ Dashboard</button>
-          <button>▤ Mis cursos</button>
+          <button
+            className={
+              ["courses", "courseDetail"].includes(professorView)
+                ? "active"
+                : ""
+            }
+            onClick={() => {
+              setSelectedTeacherCourse(null);
+              setProfessorView("courses");
+            }}
+          >
+            ▤ Mis cursos
+          </button>
           <button>▣ Materiales</button>
           <button>▥ Exámenes</button>
-          <button className="active">✂ Recortar PDF</button>
+          <button
+            className={professorView === "cropper" ? "active" : ""}
+            onClick={() => setProfessorView("cropper")}
+          >
+            ✂ Recortar PDF
+          </button>
           <button>✓ Tareas</button>
           <button>♙ Alumnos</button>
-          <button>☑ Resultados</button>
+          <button
+            className={
+              professorView === "results"
+                ? "active"
+                : ""
+            }
+            onClick={() =>
+              setProfessorView("results")
+            }
+          >
+            ☑ Resultados
+          </button>
           <div className="motto">
             <div>◉</div>
             <p>Disciplina, estudio y superación</p>
           </div>
         </aside>
 
-        <main className="content">
+        <main
+          className={`content ${
+            professorView === "courses"
+              ? "teacherCoursesMode"
+              : professorView === "courseDetail"
+                ? "teacherCourseDetailMode"
+                : professorView === "results"
+                  ? "teacherResultsMode"
+                  : ""
+          }`}
+        >
+          <section className="teacherCoursesView">
+            <div className="teacherCoursesHeading">
+              <div>
+                <p className="eyebrow">Docencia</p>
+                <h1>Mis cursos</h1>
+                <p>
+                  Aquí aparecen únicamente los cursos y salones
+                  asignados por administración.
+                </p>
+              </div>
+
+              <button
+                className="teacherCoursesRefresh"
+                type="button"
+                onClick={loadTeacherCourses}
+                disabled={teacherCoursesLoading}
+              >
+                {teacherCoursesLoading
+                  ? "Actualizando…"
+                  : "Actualizar"}
+              </button>
+            </div>
+
+            {teacherCoursesError ? (
+              <div className="teacherCoursesError">
+                <strong>No se pudieron cargar tus cursos</strong>
+                <span>{teacherCoursesError}</span>
+              </div>
+            ) : teacherCoursesLoading ? (
+              <div className="teacherCoursesEmpty">
+                <strong>Cargando tus cursos…</strong>
+                <span>
+                  Consultando las asignaciones del colegio.
+                </span>
+              </div>
+            ) : teacherCourses.length === 0 ? (
+              <div className="teacherCoursesEmpty">
+                <strong>Aún no tienes cursos asignados</strong>
+                <span>
+                  Cuando el administrador te asigne un curso y
+                  un salón, aparecerá automáticamente aquí.
+                </span>
+              </div>
+            ) : (
+              <>
+                <div className="teacherCoursesSummary">
+                  <strong>{teacherCourses.length}</strong>
+                  <span>
+                    {teacherCourses.length === 1
+                      ? "asignación activa"
+                      : "asignaciones activas"}
+                  </span>
+                </div>
+
+                <div className="teacherCoursesGrid">
+                  {teacherCourses.map((course) => {
+                    const initials = String(course.cursoNombre || "CU")
+                      .replace(/[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ ]/g, "")
+                      .split(/\s+/)
+                      .filter(Boolean)
+                      .slice(0, 2)
+                      .map((word) => word[0])
+                      .join("")
+                      .toUpperCase();
+
+                    return (
+                      <article
+                        className="teacherCourseCard"
+                        key={course.idAsignacion}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => openTeacherCourse(course)}
+                        onKeyDown={(event) => {
+                          if (
+                            event.key === "Enter" ||
+                            event.key === " "
+                          ) {
+                            event.preventDefault();
+                            openTeacherCourse(course);
+                          }
+                        }}
+                      >
+                        <div
+                          className="teacherCourseGlyph"
+                          aria-hidden="true"
+                        >
+                          {initials || "CU"}
+                        </div>
+
+                        <div className="teacherCourseInfo">
+                          <p>{course.cursoArea}</p>
+                          <h2>{course.cursoNombre}</h2>
+                          <span>{course.grupoEtiqueta}</span>
+                        </div>
+
+                        <div className="teacherCourseMeta">
+                          <div className="teacherCourseState">
+                            Activo
+                          </div>
+                          <span className="teacherCourseOpen">
+                            Abrir →
+                          </span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+
+                <div className="teacherCoursesNote">
+                  Materiales, tareas y exámenes se mantendrán
+                  separados para no sobrecargar esta pantalla.
+                </div>
+              </>
+            )}
+          </section>
+
+          <section className="teacherCourseDetailView">
+            {selectedTeacherCourse ? (
+              <>
+                <button
+                  type="button"
+                  className="teacherCourseBack"
+                  onClick={backToTeacherCourses}
+                >
+                  ← Mis cursos
+                </button>
+
+                <div className="teacherCourseDetailHero">
+                  <div>
+                    <p className="eyebrow">
+                      {selectedTeacherCourse.cursoArea}
+                    </p>
+                    <h1>
+                      {selectedTeacherCourse.cursoNombre}
+                    </h1>
+                    <div className="teacherCourseDetailGroup">
+                      {selectedTeacherCourse.grupoEtiqueta}
+                    </div>
+                  </div>
+
+                  <div className="teacherCourseDetailStatus">
+                    <span>Asignación activa</span>
+                    <strong>
+                      {selectedTeacherCourse.idAsignacion}
+                    </strong>
+                  </div>
+                </div>
+
+                <div className="teacherCourseModules">
+                  <article className="teacherCourseModuleCard">
+                    <div className="teacherCourseModuleIcon">
+                      ▣
+                    </div>
+                    <div>
+                      <p>Recursos del curso</p>
+                      <h2>Materiales</h2>
+                      <span>
+                        Publica documentos, fichas y recursos
+                        para este salón.
+                      </span>
+                    </div>
+                    <div className="teacherCourseModuleFooter">
+                      <span>Sin publicaciones</span>
+                      <button type="button" disabled>
+                        Próximamente
+                      </button>
+                    </div>
+                  </article>
+
+                  <article className="teacherCourseModuleCard">
+                    <div className="teacherCourseModuleIcon">
+                      ✓
+                    </div>
+                    <div>
+                      <p>Actividades</p>
+                      <h2>Tareas</h2>
+                      <span>
+                        Crea actividades y trabajos únicamente
+                        para este grupo.
+                      </span>
+                    </div>
+                    <div className="teacherCourseModuleFooter">
+                      <span>Sin tareas</span>
+                      <button type="button" disabled>
+                        Próximamente
+                      </button>
+                    </div>
+                  </article>
+
+                  <article className="teacherCourseModuleCard featured">
+                    <div className="teacherCourseModuleIcon">
+                      ▥
+                    </div>
+                    <div>
+                      <p>Evaluaciones</p>
+                      <h2>Exámenes</h2>
+                      <span>
+                        Los exámenes creados desde aquí quedarán
+                        vinculados automáticamente a este curso
+                        y salón.
+                      </span>
+                    </div>
+                    <div className="teacherCourseModuleFooter">
+                      <span>
+                        Crear para {selectedTeacherCourse.grupoEtiqueta}
+                      </span>
+                      <button
+                        type="button"
+                        className="teacherCourseModulePrimary"
+                        onClick={() =>
+                          prepareExamForCourse(selectedTeacherCourse)
+                        }
+                      >
+                        Preparar examen →
+                      </button>
+                    </div>
+                  </article>
+                </div>
+
+                <div className="teacherCourseContextNote">
+                  <strong>Destino automático</strong>
+                  <span>
+                    Todo lo que se cree dentro de este espacio
+                    pertenecerá a{" "}
+                    {selectedTeacherCourse.cursoNombre} ·{" "}
+                    {selectedTeacherCourse.grupoEtiqueta}.
+                    No tendrás que volver a escoger curso ni salón.
+                  </span>
+                </div>
+              </>
+            ) : (
+              <div className="teacherCoursesEmpty">
+                <strong>No hay un curso seleccionado</strong>
+                <span>
+                  Vuelve a Mis cursos y abre una asignación.
+                </span>
+              </div>
+            )}
+          </section>
+
+          <section className="teacherResultsView">
+            <div className="teacherResultsHeading">
+              <div>
+                <p className="eyebrow">Evaluaciones</p>
+                <h1>Resultados</h1>
+                <p>
+                  Entregas recibidas automáticamente de tus alumnos.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                className="teacherCoursesRefresh"
+                onClick={loadTeacherResults}
+                disabled={teacherResultsLoading}
+              >
+                {teacherResultsLoading
+                  ? "Actualizando…"
+                  : "Actualizar"}
+              </button>
+            </div>
+
+            {teacherResultsError ? (
+              <div className="teacherCoursesError">
+                <strong>
+                  No se pudieron cargar los resultados
+                </strong>
+                <span>
+                  {teacherResultsError}
+                </span>
+              </div>
+            ) : teacherResultsLoading ? (
+              <div className="teacherCoursesEmpty">
+                <strong>
+                  Cargando resultados…
+                </strong>
+                <span>
+                  Consultando las entregas de tus alumnos.
+                </span>
+              </div>
+            ) : (
+              <>
+                <div className="teacherResultsSummary">
+                  <article>
+                    <span>Entregas</span>
+                    <strong>
+                      {teacherResultsSummary.total || 0}
+                    </strong>
+                  </article>
+
+                  <article>
+                    <span>Exámenes</span>
+                    <strong>
+                      {teacherResultsSummary.examenes || 0}
+                    </strong>
+                  </article>
+
+                  <article>
+                    <span>Promedio</span>
+                    <strong>
+                      {Number(
+                        teacherResultsSummary.promedioNota || 0
+                      ).toFixed(2)}
+                    </strong>
+                    <small>sobre 20</small>
+                  </article>
+
+                  <article>
+                    <span>Rendimiento</span>
+                    <strong>
+                      {Number(
+                        teacherResultsSummary.promedioPorcentaje || 0
+                      ).toFixed(1)}%
+                    </strong>
+                  </article>
+                </div>
+
+                {teacherResults.length > 0 && (
+                  <div className="teacherResultsToolbar">
+                    <label className="teacherResultsSearch">
+                      <span>Buscar alumno</span>
+                      <input
+                        type="search"
+                        value={teacherResultsSearch}
+                        onChange={(event) =>
+                          setTeacherResultsSearch(
+                            event.target.value
+                          )
+                        }
+                        placeholder="Nombre o DNI"
+                      />
+                    </label>
+
+                    <label>
+                      <span>Curso</span>
+                      <select
+                        value={teacherResultsCourseFilter}
+                        onChange={(event) => {
+                          setTeacherResultsCourseFilter(
+                            event.target.value
+                          );
+                          setTeacherResultsExamFilter("");
+                        }}
+                      >
+                        <option value="">
+                          Todos los cursos
+                        </option>
+
+                        {teacherResultCourseOptions.map(
+                          ([id, name]) => (
+                            <option
+                              key={id}
+                              value={id}
+                            >
+                              {name}
+                            </option>
+                          )
+                        )}
+                      </select>
+                    </label>
+
+                    <label>
+                      <span>Examen</span>
+                      <select
+                        value={teacherResultsExamFilter}
+                        onChange={(event) =>
+                          setTeacherResultsExamFilter(
+                            event.target.value
+                          )
+                        }
+                      >
+                        <option value="">
+                          Todos los exámenes
+                        </option>
+
+                        {teacherResultExamOptions.map(
+                          ([id, title]) => (
+                            <option
+                              key={id}
+                              value={id}
+                            >
+                              {title}
+                            </option>
+                          )
+                        )}
+                      </select>
+                    </label>
+
+                    <div className="teacherResultsCount">
+                      <strong>
+                        {filteredTeacherResults.length}
+                      </strong>
+                      <span>
+                        de {teacherResults.length} entregas
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {teacherResults.length === 0 ? (
+                  <div className="teacherCoursesEmpty">
+                    <strong>
+                      Todavía no hay entregas
+                    </strong>
+                    <span>
+                      Cuando un alumno finalice un examen,
+                      su resultado aparecerá aquí automáticamente.
+                    </span>
+                  </div>
+                ) : filteredTeacherResults.length === 0 ? (
+                  <div className="teacherCoursesEmpty">
+                    <strong>
+                      No hay resultados con esos filtros
+                    </strong>
+                    <span>
+                      Cambia la búsqueda, el curso o el examen.
+                    </span>
+                  </div>
+                ) : (
+                  <div className="teacherResultsTableWrap">
+                    <table className="teacherResultsTable">
+                      <thead>
+                        <tr>
+                          <th>Alumno</th>
+                          <th>Examen</th>
+                          <th>Curso / salón</th>
+                          <th>Resultado</th>
+                          <th>Nota</th>
+                          <th>Entrega</th>
+                          <th></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredTeacherResults.map((result) => (
+                          <tr key={result.id}>
+                            <td>
+                              <strong>
+                                {result.alumnoNombre}
+                              </strong>
+                              <span>
+                                DNI {result.dni}
+                              </span>
+                            </td>
+                            <td>
+                              <strong>
+                                {result.examenTitulo}
+                              </strong>
+                              <span>
+                                {result.idExamen}
+                              </span>
+                            </td>
+                            <td>
+                              <strong>
+                                {result.cursoNombre}
+                              </strong>
+                              <span>
+                                {result.grupoEtiqueta}
+                              </span>
+                            </td>
+                            <td>
+                              <strong>
+                                {result.correctas}/{result.total}
+                              </strong>
+                              <span>
+                                {Number(
+                                  result.porcentaje || 0
+                                ).toFixed(1)}%
+                              </span>
+                            </td>
+                            <td>
+                              <div className="teacherResultGrade">
+                                {Number(
+                                  result.nota20 || 0
+                                ).toFixed(2)}
+                              </div>
+                            </td>
+                            <td>
+                              <strong>
+                                {result.entrega
+                                  ? new Date(
+                                      result.entrega
+                                    ).toLocaleDateString(
+                                      "es-PE"
+                                    )
+                                  : "—"}
+                              </strong>
+                              <span>
+                                {result.entrega
+                                  ? new Date(
+                                      result.entrega
+                                    ).toLocaleTimeString(
+                                      "es-PE",
+                                      {
+                                        hour: "2-digit",
+                                        minute: "2-digit"
+                                      }
+                                    )
+                                  : ""}
+                              </span>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="teacherResultDetailButton"
+                                onClick={() =>
+                                  openTeacherResultDetail(result)
+                                }
+                              >
+                                Ver detalle
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {selectedTeacherResult && (
+                  <div
+                    className="teacherResultModalBackdrop"
+                    onMouseDown={(event) => {
+                      if (
+                        event.target === event.currentTarget
+                      ) {
+                        closeTeacherResultDetail();
+                      }
+                    }}
+                  >
+                    <div
+                      className="teacherResultModal"
+                      role="dialog"
+                      aria-modal="true"
+                      aria-label="Detalle del resultado"
+                    >
+                      <div className="teacherResultModalHeader">
+                        <div>
+                          <p className="eyebrow">
+                            Detalle de entrega
+                          </p>
+                          <h2>
+                            {selectedTeacherResult.alumnoNombre}
+                          </h2>
+                          <span>
+                            {selectedTeacherResult.examenTitulo} ·{" "}
+                            {selectedTeacherResult.cursoNombre} ·{" "}
+                            {selectedTeacherResult.grupoEtiqueta}
+                          </span>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={closeTeacherResultDetail}
+                        >
+                          ✕ Cerrar
+                        </button>
+                      </div>
+
+                      {teacherResultDetailLoading ? (
+                        <div className="teacherResultModalState">
+                          <strong>
+                            Cargando detalle…
+                          </strong>
+                        </div>
+                      ) : teacherResultDetailError ? (
+                        <div className="teacherResultModalError">
+                          <strong>
+                            No se pudo abrir la entrega
+                          </strong>
+                          <span>
+                            {teacherResultDetailError}
+                          </span>
+                        </div>
+                      ) : teacherResultDetail ? (
+                        <>
+                          <div className="teacherResultDetailSummary">
+                            <article>
+                              <span>Correctas</span>
+                              <strong>
+                                {teacherResultDetail.correctas}
+                              </strong>
+                            </article>
+
+                            <article>
+                              <span>Incorrectas</span>
+                              <strong>
+                                {teacherResultDetail.incorrectas}
+                              </strong>
+                            </article>
+
+                            <article>
+                              <span>En blanco</span>
+                              <strong>
+                                {teacherResultDetail.sinResponder}
+                              </strong>
+                            </article>
+
+                            <article>
+                              <span>Nota</span>
+                              <strong>
+                                {Number(
+                                  teacherResultDetail.nota20 || 0
+                                ).toFixed(2)}
+                              </strong>
+                              <small>/20</small>
+                            </article>
+                          </div>
+
+                          <div className="teacherResultAnswers">
+                            {teacherResultDetail.preguntas.map(
+                              (question) => (
+                                <article
+                                  key={question.position}
+                                  className={`teacherResultAnswer ${
+                                    question.status
+                                  }`}
+                                >
+                                  <div>
+                                    <span>
+                                      Pregunta {question.position}
+                                    </span>
+                                    <strong>
+                                      {question.status === "correct"
+                                        ? "Correcta"
+                                        : question.status === "wrong"
+                                          ? "Incorrecta"
+                                          : "Sin responder"}
+                                    </strong>
+                                  </div>
+
+                                  <div className="teacherResultAnswerValues">
+                                    <span>
+                                      Marcó
+                                      <b>
+                                        {question.answer || "—"}
+                                      </b>
+                                    </span>
+                                    <span>
+                                      Correcta
+                                      <b>
+                                        {question.correct}
+                                      </b>
+                                    </span>
+                                  </div>
+                                </article>
+                              )
+                            )}
+                          </div>
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+                )}
+
+                <div className="teacherCoursesNote">
+                  La nota se calcula sobre 20 usando la clave privada
+                  guardada al publicar el examen. La clave no se envía
+                  al navegador del alumno.
+                </div>
+              </>
+            )}
+          </section>
+
           <section className="titleBlock">
             <p className="eyebrow">Herramienta principal</p>
             <h1>Separar preguntas de <span>PDF</span></h1>
@@ -5755,6 +6870,236 @@ function App() {
               )}
 
 
+              {savedQuestions.length > 0 && (
+                <section className="studentPublishLauncher">
+                  <div className="studentPublishLauncherMain">
+                    <div className="studentPublishLauncherIcon">
+                      ↗
+                    </div>
+
+                    <div>
+                      <p className="eyebrow">Publicación</p>
+                      <h2>Publicar examen</h2>
+                      <p>
+                        Elige el curso correspondiente y publícalo sin pasos técnicos.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="studentPublishLauncherActions">
+                    <span
+                      className={
+                        examReadyForStudents
+                          ? "publishReadyBadge ready"
+                          : "publishReadyBadge pending"
+                      }
+                    >
+                      {examReadyForStudents
+                        ? "✓ Preparado"
+                        : "Faltan datos"}
+                    </span>
+
+                    <button
+                      className="openStudentPublishButton"
+                      onClick={() => {
+                        setStudentPublishPanelOpen((current) => !current);
+
+                        if (!teacherCourses.length) {
+                          loadTeacherCourses();
+                        }
+                      }}
+                    >
+                      {studentPublishPanelOpen
+                        ? "Cerrar"
+                        : "Publicar"}
+                    </button>
+                  </div>
+                </section>
+              )}
+
+              {studentPublishPanelOpen && savedQuestions.length > 0 && (
+                <section className="studentPublishPanel simplePublishPanel">
+                  <div className="studentPublishPanelHeader">
+                    <div>
+                      <p className="eyebrow">Publicación</p>
+                      <h2>Publicar para alumnos</h2>
+                      <p>
+                        Las respuestas correctas no se envían en la versión del alumno.
+                      </p>
+                    </div>
+
+                    <button
+                      className="closeStudentPublishButton"
+                      onClick={() => setStudentPublishPanelOpen(false)}
+                    >
+                      ✕ Cerrar
+                    </button>
+                  </div>
+
+                  {!examReadyForStudents ? (
+                    <div className="studentPublishBlocked">
+                      <strong>El examen todavía no está listo.</strong>
+                      <span>
+                        Guarda todas las preguntas y completa la clave antes de publicarlo.
+                      </span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="simplePublishDestination">
+                        <div className="simplePublishDestinationText">
+                          <span>Curso y salón</span>
+
+                          {examTarget ? (
+                            <>
+                              <strong>
+                                {examTarget.cursoNombre} ·{" "}
+                                {examTarget.grupoEtiqueta}
+                              </strong>
+                              <small>
+                                Asignación {examTarget.idAsignacion}
+                              </small>
+                            </>
+                          ) : (
+                            <>
+                              <strong>
+                                Selecciona dónde se publicará
+                              </strong>
+                              <small>
+                                Solo aparecen tus cursos asignados.
+                              </small>
+                            </>
+                          )}
+                        </div>
+
+                        <select
+                          className="simplePublishSelect"
+                          value={examTarget?.idAsignacion || ""}
+                          onChange={(event) => {
+                            const selected =
+                              teacherCourses.find(
+                                course =>
+                                  course.idAsignacion ===
+                                  event.target.value
+                              ) || null;
+
+                            selectExamTarget(selected);
+                          }}
+                          disabled={teacherCoursesLoading}
+                        >
+                          <option value="">
+                            Selecciona un curso y salón
+                          </option>
+
+                          {teacherCourses.map(course => (
+                            <option
+                              key={course.idAsignacion}
+                              value={course.idAsignacion}
+                            >
+                              {course.cursoNombre} ·{" "}
+                              {course.grupoEtiqueta}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="studentPublishSecurity">
+                        <strong>✓ Publicación protegida</strong>
+                        <span>
+                          Se envían preguntas, alternativas, imágenes,
+                          lecturas y configuración. La clave correcta
+                          permanece fuera del examen del alumno.
+                        </span>
+                      </div>
+
+                      <div className="studentPublishActions simple">
+                        <button
+                          className="studentPreviewButton"
+                          onClick={() =>
+                            createStudentPublication({
+                              preview: true
+                            })
+                          }
+                          disabled={studentPublishBusy}
+                        >
+                          👁 Vista previa
+                        </button>
+
+                        <button
+                          className="studentGenerateButton"
+                          onClick={() =>
+                            createStudentPublication({
+                              preview: false
+                            })
+                          }
+                          disabled={
+                            studentPublishBusy ||
+                            !examTarget?.idAsignacion
+                          }
+                        >
+                          {studentPublishBusy
+                            ? "Publicando…"
+                            : "Publicar examen"}
+                        </button>
+                      </div>
+
+                      {studentPublishBusy &&
+                        studentPublishProgress.total > 0 && (
+                          <div className="studentPublishProgress">
+                            <div>
+                              <span>
+                                {studentPublishProgress.label ||
+                                  "Preparando"}
+                              </span>
+                              <b>
+                                {studentPublishProgress.current}/
+                                {studentPublishProgress.total}
+                              </b>
+                            </div>
+                            <div className="studentPublishProgressTrack">
+                              <span
+                                style={{
+                                  width: `${
+                                    (studentPublishProgress.current /
+                                      studentPublishProgress.total) *
+                                    100
+                                  }%`
+                                }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                      {studentPublishInfo && (
+                        <div className="simplePublishSuccess">
+                          <div className="simplePublishSuccessMark">
+                            ✓
+                          </div>
+                          <div>
+                            <strong>Examen publicado</strong>
+                            <span>
+                              {studentPublishInfo.title} ·{" "}
+                              {studentPublishInfo.course} ·{" "}
+                              {studentPublishInfo.group}
+                            </span>
+                            {studentPublishInfo.examId && (
+                              <small>
+                                Código {studentPublishInfo.examId}
+                              </small>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="studentPublishNote">
+                        El archivo se guarda automáticamente en el
+                        almacenamiento privado del colegio. No necesitas
+                        descargar JSON ni usar GitHub para publicar.
+                      </div>
+                    </>
+                  )}
+                </section>
+              )}
+
               {(savedQuestions.length > 0 || savedContexts.length > 0) && (
                 <section className="backupSection">
                   <div className="backupSectionHeader">
@@ -6063,4 +7408,90 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("root")).render(<App />);
+function readPortalSession() {
+  try {
+    const raw = sessionStorage.getItem(PORTAL_SESSION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function ProfessorAccessGate() {
+  const [accessState, setAccessState] = useState("checking");
+
+  useEffect(() => {
+    let active = true;
+    const session = readPortalSession();
+
+    if (
+      !session ||
+      session.role !== "teacher" ||
+      !session.token
+    ) {
+      sessionStorage.removeItem(PORTAL_SESSION_KEY);
+      window.location.replace("?modo=portal");
+
+      return () => {
+        active = false;
+      };
+    }
+
+    platformService
+      .validateTeacherSession(session)
+      .then(() => {
+        if (active) {
+          setAccessState("allowed");
+        }
+      })
+      .catch(() => {
+        sessionStorage.removeItem(PORTAL_SESSION_KEY);
+        window.location.replace("?modo=portal");
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (accessState !== "allowed") {
+    return (
+      <div
+        style={{
+          minHeight: "100vh",
+          display: "grid",
+          placeItems: "center",
+          background: "#f4f7fb",
+          color: "#0b294d",
+          fontFamily: "system-ui, sans-serif"
+        }}
+      >
+        <div style={{ textAlign: "center" }}>
+          <strong>Verificando acceso docente…</strong>
+          <div
+            style={{
+              marginTop: 8,
+              fontSize: 13,
+              color: "#748295"
+            }}
+          >
+            COPACABANA · Acceso seguro
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return <App />;
+}
+
+const pageParams = new URLSearchParams(window.location.search);
+const pageMode = pageParams.get("modo");
+
+createRoot(document.getElementById("root")).render(
+  pageMode === "alumno"
+    ? <StudentExamApp />
+    : pageMode === "portal"
+      ? <PortalApp />
+      : <ProfessorAccessGate />
+);

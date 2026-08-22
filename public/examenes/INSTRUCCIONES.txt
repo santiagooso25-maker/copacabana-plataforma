@@ -1,0 +1,14 @@
+EXÁMENES PUBLICADOS - COLEGIO NUESTRA SEÑORA DE COPACABANA
+
+Los archivos JSON generados desde el panel del profesor deben copiarse
+en esta carpeta.
+
+Ejemplo:
+public/examenes/simulacro-unmsm-2026-i.json
+
+Después:
+git add .
+git commit -m "Publicar simulacro UNMSM 2026-I"
+git push
+
+Vercel volverá a desplegar automáticamente.
