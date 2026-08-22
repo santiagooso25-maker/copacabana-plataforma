@@ -1194,6 +1194,7 @@ function persistLocalExamConfig(pdfName, config) {
 
 function App() {
   const [professorView, setProfessorView] = useState("cropper");
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [teacherCourses, setTeacherCourses] = useState([]);
   const [teacherCoursesLoading, setTeacherCoursesLoading] = useState(false);
   const [teacherCoursesError, setTeacherCoursesError] = useState("");
@@ -4918,20 +4919,53 @@ function App() {
             <span>Colegio · Academia</span>
           </div>
         </div>
-        <button
-          className="backButton"
-          onClick={() => {
-            sessionStorage.removeItem(PORTAL_SESSION_KEY);
-            window.location.assign("?modo=portal");
-          }}
-        >
-          ⌂ Cerrar sesión
-        </button>
+        <div className="topbarProfessorActions">
+          <button
+            type="button"
+            className="mobileSidebarButton"
+            aria-label="Abrir menú del profesor"
+            aria-expanded={mobileSidebarOpen}
+            aria-controls="teacher-navigation"
+            onClick={() =>
+              setMobileSidebarOpen((open) => !open)
+            }
+          >
+            <span aria-hidden="true">☰</span>
+            <span className="mobileMenuText">Menú</span>
+          </button>
+
+          <button
+            className="backButton"
+            onClick={() => {
+              sessionStorage.removeItem(PORTAL_SESSION_KEY);
+              window.location.assign("?modo=portal");
+            }}
+          >
+            ⌂
+            <span className="logoutLong">Cerrar sesión</span>
+            <span className="logoutShort">Salir</span>
+          </button>
+        </div>
       </header>
 
       <div className="layout">
-        <aside className="sidebar">
-          <h3>Panel del profesor</h3>
+        <aside
+          id="teacher-navigation"
+          className={`sidebar ${
+            mobileSidebarOpen ? "mobileOpen" : ""
+          }`}
+        >
+          <div className="sidebarTitleRow">
+            <h3>Panel del profesor</h3>
+            <button
+              type="button"
+              className="sidebarCloseButton"
+              aria-label="Cerrar menú"
+              onClick={() => setMobileSidebarOpen(false)}
+            >
+              ✕
+            </button>
+          </div>
           <button>⌂ Dashboard</button>
           <button
             className={
@@ -4942,6 +4976,7 @@ function App() {
             onClick={() => {
               setSelectedTeacherCourse(null);
               setProfessorView("courses");
+              setMobileSidebarOpen(false);
             }}
           >
             ▤ Mis cursos
@@ -4950,7 +4985,10 @@ function App() {
           <button>▥ Exámenes</button>
           <button
             className={professorView === "cropper" ? "active" : ""}
-            onClick={() => setProfessorView("cropper")}
+            onClick={() => {
+              setProfessorView("cropper");
+              setMobileSidebarOpen(false);
+            }}
           >
             ✂ Recortar PDF
           </button>
@@ -4962,9 +5000,10 @@ function App() {
                 ? "active"
                 : ""
             }
-            onClick={() =>
-              setProfessorView("results")
-            }
+            onClick={() => {
+              setProfessorView("results");
+              setMobileSidebarOpen(false);
+            }}
           >
             ☑ Resultados
           </button>
@@ -4973,6 +5012,16 @@ function App() {
             <p>Disciplina, estudio y superación</p>
           </div>
         </aside>
+
+        <button
+          type="button"
+          className={`sidebarBackdrop ${
+            mobileSidebarOpen ? "visible" : ""
+          }`}
+          aria-label="Cerrar menú del profesor"
+          tabIndex={mobileSidebarOpen ? 0 : -1}
+          onClick={() => setMobileSidebarOpen(false)}
+        />
 
         <main
           className={`content ${
