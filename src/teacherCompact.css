@@ -1,0 +1,16 @@
+/* Teacher-facing PDF workspace: visual only; does not affect crop geometry. */
+.teacherPdfToolbar .toolbarActions { flex-wrap: wrap; justify-content: flex-end; }
+.teacherPdfToolbar .toolbarActions > button,
+.teacherPdfToolbar .toolbarActions > label { font-size: 12px; line-height: 1.3; padding: 9px 12px; }
+.teacherPageSelect { font: inherit; color: #13243d; background: white; border: 1px solid #d7dee8; border-radius: 5px; padding: 2px 4px; max-width: 76px; }
+.teacherCompactWorkspace .reviewActions button,
+.teacherCompactWorkspace .reviewPanel .secondaryButton,
+.teacherCompactWorkspace .reviewPanel .primaryButton,
+.teacherCompactWorkspace .noDetectionMessage button,
+.teacherCompactWorkspace .quickContextActions button { font-size: 12px; line-height: 1.35; padding: 8px 10px; min-height: 34px; }
+.teacherCompactWorkspace .reviewActions { gap: 6px; }
+.teacherCompactWorkspace .reviewPanel .approveButton { font-size: 13px; padding: 9px 10px; }
+.teacherCompactWorkspace .reviewPanel .statusBox { font-size: 11px; padding: 8px 10px; }
+.teacherCompactWorkspace .noDetectionMessage p { margin: 6px 0 0; }
+.teacherPrivacyNotice { font-size: 12px; margin-bottom: 0; }
+@media (max-width:1000px) { .teacherPdfToolbar .toolbarActions { justify-content: flex-start; } }

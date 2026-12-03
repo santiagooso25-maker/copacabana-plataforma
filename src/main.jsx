@@ -4,6 +4,7 @@ import * as pdfjsLib from "pdfjs-dist";
 import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import {
   addPageToContext,
+  applySolutionKeys,
   clearExamByPdf,
   deleteContext,
   deleteQuestion,
@@ -17,19 +18,51 @@ import {
   updateQuestionNumber
 } from "./db";
 import "./styles.css";
+import "./teacherCompact.css";
+import { SHOW_DIAGNOSTICS } from "./presentationMode";
 import StudentExamApp, {
   buildStudentPackage,
   openStudentPreview,
   slugifyExam
 } from "./studentExam";
 import PortalApp from "./portal";
+import SolutionAnalysis from "./SolutionAnalysis";
+import { ambiguousSolutionNumbers, draftSolutionDecision } from "./services/solutionAssignment";
 import { platformService } from "./services/platformService";
+import { getVisionPage } from "./services/geminiVision";
+import { mergeVisualDetections, shouldReviewExamPage, preferWideNativeCrop } from "./services/visualReview";
+import { getOcrPageItems, scaleOcrItems, markOcrReview } from "./services/ocrPage";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
 
 const PORTAL_SESSION_KEY = "copacabana_portal_session_v1";
 const EXAM_TARGET_KEY = "copacabana_exam_target_v1";
 
+
+function AlternativeEditor({ alternatives, onApply }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState([]);
+  const [count, setCount] = useState(5);
+  useEffect(() => { setEditing(false); }, [alternatives]);
+  function begin() {
+    setDraft("ABCDE".split("").map(letter => alternatives.find(a => a.letter === letter)?.text || ""));
+    setCount(alternatives.map(a => a.letter).sort().join("") === "ABCD" ? 4 : 5);
+    setEditing(true);
+  }
+  return <div className="alternativesDetected">
+    <strong>Opciones detectadas</strong>
+    {!editing ? <>
+      {alternatives.map(a => <div key={a.letter} className="alternativeRow"><span>{a.letter}</span><p>{a.text || "Texto detectado"}</p></div>)}
+      <button type="button" className="secondaryButton" onClick={begin}>Editar alternativas</button>
+    </> : <>
+      <label className="fieldLabel">Cantidad de alternativas<select className="questionInput" value={count} onChange={e=>setCount(Number(e.target.value))}><option value={4}>4</option><option value={5}>5</option></select></label>
+      {draft.slice(0,count).map((text,i)=><label key={i} className="fieldLabel">{"ABCDE"[i]}<textarea className="questionInput" rows={2} value={text} onChange={e=>setDraft(old=>old.map((v,j)=>i===j?e.target.value:v))}/></label>)}
+      <p className="muted">Transcribe las alternativas tal como aparecen en la imagen. La clave se volverá a comprobar con el solucionario.</p>
+      <button type="button" className="primaryButton" disabled={draft.slice(0,count).some(v=>!v.trim())} onClick={()=>{onApply(draft.slice(0,count).map((text,i)=>({letter:"ABCDE"[i],text:text.trim(),teacherEdited:true})));setEditing(false);}}>Guardar alternativas y reevaluar clave</button>
+      <button type="button" className="secondaryButton" onClick={()=>setEditing(false)}>Cancelar edición</button>
+    </>}
+  </div>;
+}
 
 function normalizePdfText(value = "") {
   return String(value)
@@ -199,9 +232,9 @@ function findQuestionStarts(lines, rawItems) {
   });
 }
 
-function extractAlternativeRuns(text) {
+function extractAlternativeRuns(text, uppercaseOnly = false) {
   const clean = normalizePdfText(text);
-  const regex = /(?:^|\s)\(?([A-E])\s*[).:-]\s*/gi;
+  const regex = new RegExp("(?:^|\\s)\\(?([A-E])\\s*[).:-]\\s*", uppercaseOnly ? "g" : "gi");
   const matches = [];
   let match;
 
@@ -228,13 +261,20 @@ function extractAlternativeRuns(text) {
   });
 }
 
-function extractRawAlternativeMarker(text) {
+function extractRawAlternativeMarker(text, uppercaseOnly = false) {
   const clean = normalizePdfText(text);
-  const strict = clean.match(/^\(?([A-E])\s*[).:-]\s*$/i);
+  const strict = clean.match(uppercaseOnly ? /^\(?([A-E])\s*[).:-]\s*$/ : /^\(?([A-E])\s*[).:-]\s*$/i);
   if (strict) return strict[1].toUpperCase();
 
-  const attached = clean.match(/^\(?([A-E])\s*[).:-]\s*(?=\S)/i);
+  const attached = clean.match(uppercaseOnly ? /^\(?([A-E])\s*[).:-]\s*(?=\S)/ : /^\(?([A-E])\s*[).:-]\s*(?=\S)/i);
   return attached ? attached[1].toUpperCase() : null;
+}
+
+// Prefer a complete uppercase option series over lowercase relation premises.
+function hasUppercaseOptionSeries(lines) {
+  const letters = new Set(lines.flatMap(line => extractAlternativeRuns(line.text, true).map(o => o.letter)));
+  const premiseLetters = new Set(lines.map(line => line.text.match(/^\s*\(?([a-e])\s*[.)]\s*(?:\s|$|(?=\S))/)?.[1]).filter(Boolean));
+  return premiseLetters.size >= 2 && ['A','B','C','D'].every(letter => letters.has(letter));
 }
 
 function isStructuralMarker(text) {
@@ -273,6 +313,7 @@ function extractAlternativesInsideCrop(rawItems, crop) {
   if (!insideItems.length) return [];
 
   const localLines = groupTextItemsIntoLines(insideItems);
+  const uppercaseOnly = hasUppercaseOptionSeries(localLines);
   const alternativesByLetter = new Map();
 
   function register(candidate) {
@@ -300,7 +341,7 @@ function extractAlternativesInsideCrop(rawItems, crop) {
   // Pass 1: reconstructed lines. This handles both vertical options and
   // horizontal layouts such as: A) 8   B) 9   C) 5.
   for (const line of localLines) {
-    const runs = extractAlternativeRuns(line.text);
+    const runs = extractAlternativeRuns(line.text, uppercaseOnly);
 
     for (const run of runs) {
       register({
@@ -323,8 +364,8 @@ function extractAlternativesInsideCrop(rawItems, crop) {
       // If a single PDF object already contains several alternatives, the
       // line-run pass above separates them correctly. Do not let the raw
       // fallback collapse B/C/D/E into the text of A.
-      if (extractAlternativeRuns(clean).length > 1) return null;
-      const match = clean.match(/^\(?([A-E])\s*[).:-]\s*(.*)$/i);
+      if (extractAlternativeRuns(clean, uppercaseOnly).length > 1) return null;
+      const match = clean.match(uppercaseOnly ? /^\(?([A-E])\s*[).:-]\s*(.*)$/ : /^\(?([A-E])\s*[).:-]\s*(.*)$/i);
       if (!match) return null;
       return {
         ...item,
@@ -381,7 +422,7 @@ function extractAlternativesInsideCrop(rawItems, crop) {
           line.top < continuationBottom &&
           line.x >= marker.x - 4 &&
           line.x <= right &&
-          extractAlternativeRuns(line.text).length === 0
+          extractAlternativeRuns(line.text, uppercaseOnly).length === 0
         )
         .sort((a, b) => a.top - b.top)
         .map((line) => line.text);
@@ -546,6 +587,17 @@ function extractAlternativesInsideCrop(rawItems, crop) {
 function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
   if (!lines.length || !canvasWidth || !canvasHeight) return [];
 
+  // Separate columns BEFORE joining rows when explicit numbered headings
+  // establish two independent lanes in a worked-solutions document.
+  const structural = rawItems.filter(i => /^(?:PREGUNTA|RESOLUCI[ÓO]N)\s+(?:N[.°º]*\s*)?\d{1,3}\b/i.test(normalizePdfText(i.text)));
+  const leftHeads = structural.filter(i => i.x < canvasWidth * .30);
+  const rightHeads = structural.filter(i => i.x > canvasWidth * .49 && i.x < canvasWidth * .72);
+  const independentLanes = structural.some(i => /^RESOLUCI/i.test(i.text)) && leftHeads.length > 0 && rightHeads.length > 0;
+  if (independentLanes) {
+    const left = rawItems.filter(i => i.x + i.width / 2 < canvasWidth / 2);
+    const right = rawItems.filter(i => i.x + i.width / 2 >= canvasWidth / 2);
+    lines = [...groupTextItemsIntoLines(left), ...groupTextItemsIntoLines(right)];
+  }
   const rawQuestions = findQuestionStarts(lines, rawItems);
   if (!rawQuestions.length) return [];
 
@@ -557,7 +609,7 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
   // pages such as Questions 20–23.
   const hasLeft = centers.some((value) => value < canvasWidth * 0.45);
   const hasRight = centers.some((value) => value > canvasWidth * 0.55);
-  let twoColumns = hasLeft && hasRight;
+  let twoColumns = independentLanes || (hasLeft && hasRight);
   let columnSplitX = canvasWidth / 2;
   let columnDetectionMode = twoColumns ? "classic" : "single";
 
@@ -674,6 +726,41 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
     }
   }
 
+  // V36.4: a long single-column paragraph can create false "opposite"
+  // content. Only override the one-sided heuristic when actual text spans
+  // cross the centre AND the page contains explicit numbered resolutions.
+  // Real two-column pages and ordinary exam PDFs retain their previous path.
+  const namedResolution = /^RESOLUCI[ÓO]N\s+(\d{1,3})\b/i;
+  const namedQuestion = /^PREGUNTA\s*(?:N[.°º]*\s*)?\d{1,3}\b/i;
+  const explicitResolution = rawItems.some(item => namedResolution.test(normalizePdfText(item.text))) ||
+    lines.some(line => namedResolution.test(normalizePdfText(line.text)));
+  const oppositeHeading = rawItems.some(item =>
+    namedQuestion.test(normalizePdfText(item.text)) && item.x > canvasWidth * 0.48);
+  const crossingSpans = rawItems.filter(item =>
+    item.x < canvasWidth * 0.43 && item.x + item.width > canvasWidth * 0.54 &&
+    normalizePdfText(item.text).length >= 16);
+  const crossingRows = new Set(crossingSpans.map(item => Math.round(item.top / 12)));
+  if (columnDetectionMode === "one-sided-left-fallback" && explicitResolution &&
+      !oppositeHeading && (crossingRows.size >= 2 || crossingSpans.some(item =>
+        item.x < canvasWidth * 0.2 && item.x + item.width > canvasWidth * 0.8))) {
+    twoColumns = false;
+    columnDetectionMode = "single-confirmed-crossing";
+  }
+
+  // V36.6: a full-width question with a central diagram can look like two lanes.
+  // Require a single named question and a matching resolution on the left,
+  // plus actual long lines spanning the middle within the question itself.
+  if (twoColumns && !independentLanes && rawQuestions.length === 1) {
+    const q = rawQuestions[0];
+    const start = q.line;
+    const stop = rawItems.find(i => namedResolution.test(normalizePdfText(i.text)) && i.top > start.top && i.x < canvasWidth * .30);
+    const wideProse = lines.filter(l => l.top > start.top && (!stop || l.top < stop.top) && l.x < canvasWidth * .25 && l.right > canvasWidth * .78 && normalizePdfText(l.text).length >= 35);
+    if (stop && start.x < canvasWidth * .25 && !oppositeHeading && wideProse.length >= 2) {
+      twoColumns = false;
+      columnDetectionMode = "single-confirmed-crossing";
+    }
+  }
+
   function getColumn(line) {
     if (!twoColumns) return "single";
     return (line.centerX ?? line.x) < columnSplitX ? "left" : "right";
@@ -703,7 +790,7 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
   }));
 
   const hardMarkers = linesWithColumns
-    .filter((line) => isHardBoundaryMarker(line.text))
+    .filter((line) => isHardBoundaryMarker(line.text) || namedResolution.test(normalizePdfText(line.text)))
     .filter((line) => !extractQuestionNumber(line.text))
     .map((line) => ({ ...line, boundaryType: "section" }));
 
@@ -733,7 +820,7 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
     const nextBoundary = candidateBoundaries[0] || null;
 
     const regionBottom = nextBoundary
-      ? Math.max(startLine.bottom + 28, nextBoundary.top - 8)
+      ? (independentLanes ? nextBoundary.top - 2 : Math.max(startLine.bottom + 28, nextBoundary.top - 8))
       : canvasHeight - Math.max(18, canvasHeight * 0.018);
 
     const regionLines = linesWithColumns.filter(
@@ -750,6 +837,7 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
         item.top < regionBottom
     );
 
+    const uppercaseOnly = hasUppercaseOptionSeries(regionLines);
     const alternativesByLetter = new Map();
 
     function registerAlternative(candidate) {
@@ -775,7 +863,7 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
     for (const line of regionLines) {
       if (line.top <= startLine.top + 2) continue;
 
-      const runs = extractAlternativeRuns(line.text);
+      const runs = extractAlternativeRuns(line.text, uppercaseOnly);
       runs.forEach((run) => {
         const fraction =
           line.text.length > 0 ? run.markerStart / line.text.length : 0;
@@ -795,7 +883,7 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
     const rawMarkers = regionRaw
       .map((item) => ({
         ...item,
-        letter: extractRawAlternativeMarker(item.text)
+        letter: extractRawAlternativeMarker(item.text, uppercaseOnly)
       }))
       .filter((item) => item.letter)
       .sort((a, b) => {
@@ -830,7 +918,7 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
       const reconstructed = normalizePdfText(
         sameRowLines
           .map((line) => {
-            const runs = extractAlternativeRuns(line.text);
+            const runs = extractAlternativeRuns(line.text, uppercaseOnly);
             const own = runs.find((run) => run.letter === marker.letter);
 
             return own
@@ -873,7 +961,9 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
 
     let contentBottom;
 
-    if (alternatives.length >= 4 && lastAlternativeBottom) {
+    if (independentLanes && nextBoundary) {
+      contentBottom = Math.min(regionBottom, Math.max(regionTextBottom + 3, startLine.bottom + 5));
+    } else if (alternatives.length >= 4 && lastAlternativeBottom) {
       contentBottom = Math.min(
         regionBottom,
         Math.max(lastAlternativeBottom + 18, startLine.bottom + 42)
@@ -931,19 +1021,24 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
     } else {
       minX = Math.max(8, minX - 14);
       maxX = Math.min(canvasWidth - 8, maxX + 14);
+      if (columnDetectionMode === "single-confirmed-crossing") {
+        // Include drawings without text, which PDF.js cannot measure.
+        minX = Math.min(minX, Math.max(8, startLine.x - 10));
+        maxX = Math.max(maxX, canvasWidth * 0.96);
+      }
     }
 
     const top = Math.max(6, startLine.top - 10);
     const bottom = Math.min(
       canvasHeight - 6,
-      Math.max(contentBottom, top + 50)
+      Math.max(contentBottom, top + (independentLanes ? 15 : 50))
     );
 
     const finalCrop = {
       x: minX,
       y: top,
       width: Math.max(40, maxX - minX),
-      height: Math.max(50, bottom - top)
+      height: Math.max(independentLanes ? 15 : 50, bottom - top)
     };
 
     // V9: keep the proven V8 geometry, but NEVER take alternatives from
@@ -961,7 +1056,9 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
       headline: startLine.text,
       source: question.source,
       columnDetectionMode,
-      columnSplitX
+      columnSplitX,
+      independentLanes,
+      boundedByResolution: Boolean(nextBoundary && namedResolution.test(normalizePdfText(nextBoundary.text)))
     };
   });
 
@@ -1470,7 +1567,9 @@ function App() {
   const [previewBlob, setPreviewBlob] = useState(null);
   const [questionNumber, setQuestionNumber] = useState("");
   const [questionContextId, setQuestionContextId] = useState("");
-  const [correctAnswer, setCorrectAnswer] = useState("");
+  // null = allow automatic suggestion; empty string = intentionally left blank.
+  const [manualCorrectAnswer, setCorrectAnswer] = useState(null);
+  const [solutionReport, setSolutionReport] = useState(null);
   const [answerKeyOpen, setAnswerKeyOpen] = useState(false);
   const [bankOpen, setBankOpen] = useState(false);
   const [answerKeyFilter, setAnswerKeyFilter] = useState("all");
@@ -1523,6 +1622,24 @@ function App() {
   const [pageDetections, setPageDetections] = useState([]);
   const [detectedAlternatives, setDetectedAlternatives] = useState([]);
   const [pageHasText, setPageHasText] = useState(false);
+  const [pageOcrState, setPageOcrState] = useState("");
+  const [visionEnabled, setVisionEnabled] = useState(true);
+  const [visionFull, setVisionFull] = useState(true);
+  const visionFullRef = useRef(true);
+  visionFullRef.current = visionFull;
+  const visionEnabledRef = useRef(true);
+  const automaticSelectionRef = useRef(0);
+  const teacherInteractionRef = useRef(0);
+  const manuallyEditedAlternativesRef = useRef(false);
+  const visiblePageRef = useRef(pageNumber);
+  visiblePageRef.current = pageNumber;
+  visionEnabledRef.current = visionEnabled;
+  const [visualPage, setVisualPage] = useState(null);
+  const [questionVisionStatus, setQuestionVisionStatus] = useState(null);
+  const [visualRetry, setVisualRetry] = useState(0);
+  const visualRequestRef = useRef(null);
+  const [pageOcrError, setPageOcrError] = useState("");
+  const [ocrRetry, setOcrRetry] = useState(0);
   const [keepContextForNext, setKeepContextForNext] = useState(false);
   const [hasSuggestedCrop, setHasSuggestedCrop] = useState(false);
   const [cropAdjusted, setCropAdjusted] = useState(false);
@@ -1597,7 +1714,20 @@ function App() {
   const crossPagePreviewSequenceRef = useRef(0);
 
   const examAnalysisCancelRef = useRef(false);
+  const currentPdfRef = useRef(null);
   const questionWorkspaceRef = useRef(null);
+
+  // Suggestions are derived from the current PDF, number and actual crop options.
+  // No effect writes over a teacher's manual selection.
+  const activeSolutionCandidates = solutionReport && solutionReport.pdf === pdf ? solutionReport.candidates : null;
+  const blockedSolutionNumbers = ambiguousSolutionNumbers(examAnalysis);
+  const draftBlockedNumbers = [...blockedSolutionNumbers, ...ambiguousSolutionNumbers(pageDetections)];
+  const currentSolutionDecision = activeSolutionCandidates && previewBlob &&
+    interactionMode === "question" && (crossPageMode || (crop && pageDetectionsPage === pageNumber))
+    ? draftSolutionDecision(activeSolutionCandidates, questionNumber, detectedAlternatives, savedQuestions, draftBlockedNumbers)
+    : null;
+  const suggestedAnswer = currentSolutionDecision?.state === "ready" ? currentSolutionDecision.letter : "";
+  const correctAnswer = manualCorrectAnswer ?? suggestedAnswer;
 
   useEffect(() => {
     if (!fileName) {
@@ -2203,15 +2333,19 @@ function App() {
       const buffer = await file.arrayBuffer();
       const loadedPdf = await pdfjsLib.getDocument({ data: buffer }).promise;
 
+      setSolutionReport(null);
+      currentPdfRef.current = loadedPdf;
       setPdf(loadedPdf);
       setFileName(file.name);
       setPageNumber(1);
       setQuestionNumber("");
       setQuestionContextId("");
-      setCorrectAnswer("");
+      setCorrectAnswer(null);
       setAnswerKeyFilter("all");
       setContextTargetId("");
       setPageDetections([]);
+      setPageOcrState("");
+      setPageOcrError("");
       setPageDetectionsPage(null);
       setDetectedAlternatives([]);
       setInteractionMode("question");
@@ -2262,7 +2396,11 @@ function App() {
     let cancelled = false;
 
     async function renderPage() {
+      setPageOcrState("");
+      setPageOcrError("");
+      setPageDetectionsPage(null);
       const page = await pdf.getPage(pageNumber);
+      if (cancelled) return;
       const baseViewport = page.getViewport({ scale: 1 });
       const maxWidth = Math.min(window.innerWidth - 90, 980);
       const scale = Math.max(0.6, Math.min(1.7, maxWidth / baseViewport.width));
@@ -2310,8 +2448,10 @@ function App() {
       if (!cancelled) {
         setCrop(null);
         cropRef.current = null;
+        manuallyEditedAlternativesRef.current=false;
 
         if (!crossPageModeRef.current) {
+          setCorrectAnswer(null);
           replacePreview(null);
           setDetectedAlternatives([]);
         } else {
@@ -2323,7 +2463,7 @@ function App() {
         setPageHasText(lines.length > 0);
         setPageTextItems(mappedItems);
         setPageDetections(detections);
-        setPageDetectionsPage(pageNumber);
+        setPageDetectionsPage(lines.length ? pageNumber : null);
         setHasSuggestedCrop(false);
         setCropAdjusted(false);
         suggestedCropRef.current = null;
@@ -2346,6 +2486,29 @@ function App() {
 
         redrawOverlay(null);
 
+        if (!lines.length) {
+          if (crossPageModeRef.current) setStatus(`Continuación de la pregunta ${questionNumber || ""}: selecciona únicamente la parte que continúa en la página ${pageNumber}.`);
+          setPageOcrState("busy");
+          // No se vuelve a dibujar ni se borra un recorte manual al terminar OCR.
+          try {
+            const recognized = await getOcrPageItems(pdf, pageNumber);
+            if (cancelled) return;
+            const items = scaleOcrItems(recognized, scale);
+            const ocrLines = groupTextItemsIntoLines(items);
+            const suggestions = markOcrReview(buildPageDetections(ocrLines, items, canvas.width, canvas.height));
+            setPageHasText(ocrLines.length > 0);
+            setPageTextItems(items);
+            setPageDetections(suggestions);
+            setPageOcrState("done");
+          } catch (error) {
+            if (cancelled) return;
+            setPageOcrState("error");
+            setPageOcrError(error?.message || "No se pudo reconocer la página.");
+          }
+          if (!cancelled) setPageDetectionsPage(pageNumber);
+          return;
+        }
+
         if (crossPageModeRef.current) {
           setStatus(
             `Continuación de la pregunta ${questionNumber || ""}: selecciona únicamente la parte que continúa en la página ${pageNumber}.`
@@ -2363,7 +2526,7 @@ function App() {
           );
         } else {
           setStatus(
-            `Esta página no contiene texto seleccionable. Más adelante activaremos OCR gratuito para este caso.`
+            `Esta página no contiene texto seleccionable.`
           );
         }
       }
@@ -2371,28 +2534,41 @@ function App() {
 
     renderPage();
     return () => { cancelled = true; };
-  }, [pdf, pageNumber]);
+  }, [pdf, pageNumber, ocrRetry]);
+
+  // Visual review is opt-in once per teacher workspace. It never modifies an
+  // existing manual crop, local detection or stored image.
+  useEffect(() => {
+    if (!visionEnabled || !pdf || pageDetectionsPage !== pageNumber || pageOcrState === "busy" || examAnalysisRunning || crossPageMode) return;
+    const forced = visualRequestRef.current?.pdf === pdf && visualRequestRef.current?.page === pageNumber && visualRequestRef.current?.retry === visualRetry;
+    const needs = visionFull || pageOcrState === "done" || pageOcrState === "error" || !pageDetections.length || pageDetections.some(d => d.needsReview);
+    if (!needs && !forced) return;
+    let active = true;
+    setVisualPage({pdf,page:pageNumber,busy:true,questions:[],error:""});
+    getVisionPage(pdf,pageNumber,readPortalSession()).then(result=>{
+      if(active)setVisualPage({pdf,page:pageNumber,busy:false,questions:result.questions,usage:result.usage,cacheHit:result.cacheHit,error:""});
+    }).catch(error=>{
+      if(active)setVisualPage({pdf,page:pageNumber,busy:false,questions:[],error:error.message||"No disponible"});
+    });
+    return ()=>{active=false;};
+  }, [visionEnabled,visionFull,pdf,pageNumber,pageDetectionsPage,pageOcrState,pageDetections,examAnalysisRunning,crossPageMode,visualRetry]);
 
   useEffect(() => {
     if (!pendingExamJump) return;
     if (pageNumber !== pendingExamJump.pageNumber) return;
     if (pageDetectionsPage !== pendingExamJump.pageNumber) return;
 
-    const match = pageDetections.find(
-      (detection) =>
-        String(detection.number) === String(pendingExamJump.number)
-    );
-
+    const item=pendingExamJump;
+    const matches=pageDetections.filter(d=>String(d.number)===String(item.number));
+    if (addingContinuationRef.current || crossPageModeRef.current) {setPendingExamJump(null);return;}
     setPendingExamJump(null);
-
-    if (!match) {
-      setStatus(
-        `Abrí la página ${pendingExamJump.pageNumber}, pero esa pregunta necesita revisión manual.`
-      );
-      return;
+    if(matches.length===1){applyDetectedQuestion(matches[0],false,item.forceVision);return;}
+    if(visionEnabled && matches.length===0){
+      const visual=visualPage?.pdf===pdf && visualPage?.page===pageNumber ? visualPage.questions?.find(q=>String(q.number)===String(item.number)) : null;
+      const q=visual || (item.visualBox ? {number:item.number,box:item.visualBox,options:item.alternatives} : null);
+      if(q){applyDetectedQuestion(visualDetection(q),true);return;}
     }
-
-    applyDetectedQuestion(match);
+    setStatus(`Abrí la página ${item.pageNumber}, pero esa pregunta necesita revisión manual.`);
   }, [pendingExamJump, pageNumber, pageDetectionsPage, pageDetections]);
 
 
@@ -2603,6 +2779,7 @@ function App() {
     setCropAdjusted(false);
 
     // Un nuevo recorte principal inicia una pregunta nueva.
+    setCorrectAnswer(null);
     continuationBlocksRef.current = [];
     continuationDraftRef.current = null;
     addingContinuationRef.current = false;
@@ -3889,7 +4066,7 @@ function App() {
       replacePreview(null);
       setCrop(null);
       cropRef.current = null;
-      setCorrectAnswer("");
+      setCorrectAnswer(null);
 
       continuationBlocksRef.current = [];
       continuationDraftRef.current = null;
@@ -3923,11 +4100,12 @@ function App() {
   }
 
   function clearCrop() {
+    manuallyEditedAlternativesRef.current=false;
     setCrop(null);
     cropRef.current = null;
     replacePreview(null);
     setDetectedAlternatives([]);
-    setCorrectAnswer("");
+    setCorrectAnswer(null);
 
     continuationBlocksRef.current = [];
     continuationDraftRef.current = null;
@@ -4229,10 +4407,13 @@ function App() {
     let pagesWithoutText = 0;
     let pagesWithTextNoQuestions = 0;
     let errors = 0;
+    let ocrFailed = false;
+    let visionFailed = false;
+    let visualReviewed = 0;
 
     try {
       for (let pageIndex = 1; pageIndex <= pdf.numPages; pageIndex += 1) {
-        if (examAnalysisCancelRef.current) break;
+        if (examAnalysisCancelRef.current || currentPdfRef.current !== pdf) break;
 
         try {
           const page = await pdf.getPage(pageIndex);
@@ -4240,7 +4421,7 @@ function App() {
           const viewport = page.getViewport({ scale: analysisScale });
           const textContent = await page.getTextContent();
 
-          const mappedItems = textContent.items
+          let mappedItems = textContent.items
             .filter((item) => normalizePdfText(item.str))
             .map((item) => {
               const tx = pdfjsLib.Util.transform(
@@ -4266,40 +4447,44 @@ function App() {
               };
             });
 
-          const lines = groupTextItemsIntoLines(mappedItems);
-
-          if (!lines.length) {
-            pagesWithoutText += 1;
-          } else {
-            const detections = buildPageDetections(
-              lines,
-              mappedItems,
-              viewport.width,
-              viewport.height
-            );
-
-            if (!detections.length) {
-              pagesWithTextNoQuestions += 1;
+          let lines = groupTextItemsIntoLines(mappedItems);
+          let usedOcr = false;
+          if (examAnalysisCancelRef.current || currentPdfRef.current !== pdf) break;
+          if (!lines.length && !ocrFailed) {
+            setStatus(`Reconociendo página escaneada ${pageIndex} de ${pdf.numPages} mediante OCR local…`);
+            try {
+              mappedItems = scaleOcrItems(await getOcrPageItems(pdf, pageIndex), analysisScale);
+              lines = groupTextItemsIntoLines(mappedItems);
+              usedOcr = true;
+            } catch (ocrError) {
+              ocrFailed = true;
+              console.warn(`OCR no disponible en página ${pageIndex}`, ocrError);
             }
-
-            detections.forEach((detection) => {
-              collected.push({
-                pageNumber: pageIndex,
-                number: detection.number,
-                alternatives: detection.alternatives || [],
-                detectedLetters: detection.detectedLetters || [],
-                missingLetters: detection.missingLetters || [],
-                confidence: detection.confidence || "revisar",
-                needsReview: Boolean(detection.needsReview),
-                column: detection.column || "single"
-              });
-            });
           }
+          if (examAnalysisCancelRef.current || currentPdfRef.current !== pdf) break;
+
+          const nativeDetections = lines.length ? buildPageDetections(lines,mappedItems,viewport.width,viewport.height) : [];
+          let detections = usedOcr ? markOcrReview(nativeDetections) : nativeDetections;
+          if (!visionFailed && shouldReviewExamPage({enabled:visionEnabledRef.current,full:visionFullRef.current,usedOcr,detections})) {
+            setStatus(`Gemini revisando página ${pageIndex} de ${pdf.numPages}…`);
+            try {
+              const v=await getVisionPage(pdf,pageIndex,readPortalSession());
+              if(examAnalysisCancelRef.current || currentPdfRef.current !== pdf) break;
+              visualReviewed++;
+              if(visionEnabledRef.current) detections=mergeVisualDetections(detections,v.questions,viewport.width,viewport.height);
+            }catch(error){visionFailed=true;console.warn("Gemini no disponible; se conserva el mapa local",error.message);}
+          }
+          if (!lines.length && !detections.length) pagesWithoutText += 1;
+          else if (!detections.length) pagesWithTextNoQuestions += 1;
+          detections.forEach(detection=>{
+            collected.push({pageNumber:pageIndex,number:detection.number,alternatives:detection.alternatives||[],detectedLetters:detection.detectedLetters||[],missingLetters:detection.missingLetters||[],confidence:detection.confidence||"revisar",needsReview:Boolean(detection.needsReview),column:detection.column||"single",source:detection.source||(usedOcr?"ocr":"pdf"),visualBox:detection.visualBox||null,visualComparison:detection.visualComparison||null});
+          });
         } catch (pageError) {
           console.error(`Error analizando página ${pageIndex}`, pageError);
           errors += 1;
         }
 
+        if (currentPdfRef.current !== pdf) return;
         const sorted = [...collected].sort((a, b) => {
           if (a.pageNumber !== b.pageNumber) {
             return a.pageNumber - b.pageNumber;
@@ -4327,17 +4512,20 @@ function App() {
         await new Promise((resolve) => setTimeout(resolve, 0));
       }
 
+      if (currentPdfRef.current !== pdf) return;
       const wasCancelled = examAnalysisCancelRef.current;
       const reviewCount = collected.filter((item) => item.needsReview).length;
 
       setStatus(
         wasCancelled
           ? `Análisis detenido: ${collected.length} pregunta(s) encontradas hasta ahora.`
-          : `Análisis completo: ${collected.length} pregunta(s) encontradas · ${reviewCount} para revisar.`
+          : `Análisis completo: ${collected.length} pregunta(s) encontradas · ${reviewCount} para revisar.${visionEnabled ? ` Gemini: ${visualReviewed} página(s) revisadas.${visionFailed ? " No disponible en parte del análisis; se conservó el método local." : ""}` : ""}`
       );
     } finally {
-      setExamAnalysisRunning(false);
-      examAnalysisCancelRef.current = false;
+      if (currentPdfRef.current === pdf) {
+        setExamAnalysisRunning(false);
+        examAnalysisCancelRef.current = false;
+      }
     }
   }
 
@@ -4604,7 +4792,11 @@ function App() {
               crop: { ...detection.crop },
               continuationBlocks: [],
               alternatives: strictAlternatives,
-              correctAnswer: "",
+              correctAnswer: (() => {
+                if (!activeSolutionCandidates) return "";
+                const decision = draftSolutionDecision(activeSolutionCandidates, item.number, strictAlternatives, savedQuestions, blockedSolutionNumbers);
+                return decision.state === "ready" ? decision.letter : "";
+              })(),
               contextId: null,
               contextTitle: "",
               autoSaved: true,
@@ -4704,14 +4896,20 @@ function App() {
     });
   }
 
-  function openExamDetection(item) {
+  function openExamDetection(item, forceVision = true) {
     if (!item) return;
+    if (addingContinuationRef.current || crossPageModeRef.current || saving || isDrawing) {setStatus("Termina o cancela la edición antes de cambiar de pregunta.");return;}
+    if (cropRef.current && (cropAdjusted || manuallyEditedAlternativesRef.current || manualCorrectAnswer!==null || continuationBlocksRef.current.length) && !window.confirm("¿Cambiar de pregunta sin guardar los ajustes actuales?")) return;
+    ++automaticSelectionRef.current;
 
     setInteractionMode("question");
-    setExamAnalysisOpen(true);
+    if(examAnalysis.length) setExamAnalysisOpen(true);
     setPendingExamJump({
       pageNumber: item.pageNumber,
-      number: item.number
+      number: item.number,
+      visualBox:item.visualBox,
+      alternatives:item.alternatives,
+      forceVision
     });
 
     scrollToQuestionWorkspace();
@@ -4719,27 +4917,61 @@ function App() {
     if (pageNumber !== item.pageNumber) {
       setPageNumber(item.pageNumber);
       setStatus(
-        `Abriendo página ${item.pageNumber} · Pregunta ${item.number}...`
+        `Abriendo página ${item.pageNumber} · Pregunta ${item.number}...${visionEnabled && forceVision ? " · Revisando con Gemini al cargar la página." : ""}`
       );
       return;
     }
 
     if (pageDetectionsPage === item.pageNumber) {
-      const match = pageDetections.find(
-        (detection) => String(detection.number) === String(item.number)
-      );
+      const matches = pageDetections.filter(detection => String(detection.number) === String(item.number));
 
-      if (match) {
+      if (matches.length === 1) {
         setPendingExamJump(null);
-        applyDetectedQuestion(match);
+        applyDetectedQuestion(matches[0], false, forceVision);
       }
     }
   }
 
-  async function applyDetectedQuestion(detection) {
-    if (!detection?.crop) return;
+  function visualDetection(q) {
+    const canvas=canvasRef.current;if(!canvas)return null;
+    const local=pageDetections.filter(d=>String(Number(d.number))===String(Number(q.number)));
+    const [y1,x1,y2,x2]=q.box;
+    const rectangle={x:Math.floor(x1*canvas.width/1000),y:Math.floor(y1*canvas.height/1000),width:Math.ceil((x2-x1)*canvas.width/1000),height:Math.ceil((y2-y1)*canvas.height/1000)};
+    rectangle.width=Math.min(rectangle.width,canvas.width-rectangle.x);rectangle.height=Math.min(rectangle.height,canvas.height-rectangle.y);
+    const headingItems=pageTextItems.filter(i=>/^PREGUNTA\s*(?:N[.°º]*\s*)?\d{1,3}\b/i.test(i.text));
+    const own=headingItems.filter(i=>String(Number(extractQuestionNumber(i.text)))===String(Number(q.number)));
+    const inside=i=>i.x+i.width/2>=rectangle.x && i.x+i.width/2<=rectangle.x+rectangle.width && i.top+i.height/2>=rectangle.y && i.top+i.height/2<=rectangle.y+rectangle.height;
+    const localInside=(item)=>{const c=local[0]?.crop;return c && item.x+item.width/2>=c.x && item.x+item.width/2<=c.x+c.width && item.top+item.height/2>=c.y && item.top+item.height/2<=c.y+c.height;};
+    const localAnchorSafe=own.length===0 || (own.length===1 && localInside(own[0]) && !headingItems.some(i=>i!==own[0]&&localInside(i)));
+    if(local.length===1 && localAnchorSafe && (preferWideNativeCrop(local[0],q,canvas.width,canvas.height) || (local[0].independentLanes && !local[0].needsReview &&
+      local[0].detectedLetters?.join('')===q.options.map(o=>o.letter).sort().join('')))) return local[0];
+    if(local.length===1 && own.length===1 && (!inside(own[0]) || headingItems.some(i=>i!==own[0]&&inside(i)))) return {...local[0],needsReview:true};
+    return {number:q.number,crop:rectangle,alternatives:q.options,needsReview:true,source:"gemini"};
+  }
 
+  async function applyDetectedQuestion(detection, explicitVisual = false, forceVision = false) {
+    if (!detection?.crop) return;
+    // V36.7: show the available crop before waiting for a remote request.
+    const selection = ++automaticSelectionRef.current;
+    const interaction = teacherInteractionRef.current;
+    let deferredVisual = null;
+    let visualOutcome = explicitVisual && detection.source==="gemini" ? "applied" : "local";
+    const reportVision = (state, detail="") => setQuestionVisionStatus({pdf,page:pageNumber,number:String(detection.number),selection,state,detail});
+    if (!explicitVisual && visionEnabled && (forceVision || detection.needsReview)) {
+      const currentVisual = visualPage?.pdf===pdf && visualPage?.page===pageNumber ? visualPage : null;
+      if (currentVisual && !currentVisual.busy && !currentVisual.error) {
+        const q=currentVisual.questions.find(v=>String(Number(v.number))===String(Number(detection.number)));
+        if(q) detection=visualDetection(q)||detection;
+        visualOutcome = q ? (detection.source==="gemini" ? "applied" : "checked") : "no-match";
+      } else if ((!examAnalysisRunning || forceVision) && !crossPageModeRef.current && !addingContinuationRef.current) {
+        // The existing service deduplicates requests and reads persistent cache.
+        deferredVisual = getVisionPage(pdf,pageNumber,readPortalSession()).catch(error=>({error:error.message||"Gemini no disponible"}));
+      }
+    }
+
+    reportVision(deferredVisual ? "busy" : visualOutcome);
     const rectangle = { ...detection.crop };
+    manuallyEditedAlternativesRef.current=false;
 
     setInteractionMode("question");
 
@@ -4761,14 +4993,15 @@ function App() {
     setCrossPagePartCount(0);
 
     setQuestionNumber(String(detection.number));
-    setCorrectAnswer("");
+    setCorrectAnswer(null);
     setQuestionContextId(
       keepContextForNext ? questionContextId : ""
     );
-    const strictAlternatives = extractAlternativesInsideCrop(
-      pageTextItems,
-      rectangle
-    );
+    const strictAlternatives = detection.source === "gemini" && Array.isArray(detection.alternatives)
+      ? detection.alternatives
+      : extractAlternativesInsideCrop(pageTextItems, rectangle);
+    // Never leave the previous question's image available for approval.
+    replacePreview(null);
     setDetectedAlternatives(strictAlternatives);
     setCrop(rectangle);
     cropRef.current = rectangle;
@@ -4778,23 +5011,56 @@ function App() {
     redrawOverlay(rectangle);
 
     try {
-      const blob = await createCropBlob();
+      const blob = await createCropBlob(rectangle);
+      if (selection!==automaticSelectionRef.current || currentPdfRef.current!==pdf || visiblePageRef.current!==pageNumber || cropRef.current!==rectangle) {
+        if(deferredVisual && selection===automaticSelectionRef.current && currentPdfRef.current===pdf && visiblePageRef.current===pageNumber) reportVision("preserved");
+        return;
+      }
       if (blob) replacePreview(blob);
 
       const altCount = strictAlternatives.length;
-
-      const reviewText = detection.needsReview
-        ? " · conviene revisar los límites"
-        : "";
-
-      setStatus(
-        `Pregunta ${detection.number} seleccionada automáticamente · ${altCount} alternativa(s) detectada(s)${reviewText}. Puedes ajustar el rectángulo desde sus bordes.`
-      );
+      const reviewText = detection.needsReview ? " · conviene revisar los límites" : "";
+      setStatus(`Pregunta ${detection.number} seleccionada automáticamente · ${altCount} alternativa(s) detectada(s)${reviewText}.${deferredVisual ? " Gemini está revisando; puedes trabajar sin esperar." : " Puedes ajustar el rectángulo desde sus bordes."}`);
     } catch (error) {
       console.error(error);
-      setStatus(
-        "Se detectó la pregunta, pero no pude generar la vista previa automática."
-      );
+      if (selection===automaticSelectionRef.current && cropRef.current===rectangle) setStatus("Se detectó la pregunta, pero no pude generar la vista previa automática.");
+    }
+
+    if (!deferredVisual) return;
+    const stillCurrent = () => selection===automaticSelectionRef.current &&
+      interaction===teacherInteractionRef.current && currentPdfRef.current===pdf &&
+      visiblePageRef.current===pageNumber && cropRef.current===rectangle &&
+      visionEnabledRef.current && !crossPageModeRef.current && !addingContinuationRef.current &&
+      !cropInteractionRef.current && !continuationBlocksRef.current.length;
+    const result = await deferredVisual;
+    if (!stillCurrent()) {
+      if(selection===automaticSelectionRef.current && currentPdfRef.current===pdf && visiblePageRef.current===pageNumber) reportVision("preserved");
+      return;
+    }
+    if(result?.error){reportVision("error",result.error);setStatus("Gemini no disponible. Se conserva el recorte local.");return;}
+    const q=result?.questions?.find(v=>String(Number(v.number))===String(Number(detection.number)));
+    const improved=q ? visualDetection(q) : null;
+    if (!improved?.crop || improved.source!=="gemini") {
+      reportVision(q ? "checked" : "no-match");
+      setStatus(`Pregunta ${detection.number}: se conserva el recorte local. Puedes ajustar sus límites.`);
+      return;
+    }
+    const nextRectangle={...improved.crop};
+    try {
+      // Prepare the replacement off-screen; commit image and coordinates together.
+      const nextBlob=await createCropBlob(nextRectangle);
+      if (!stillCurrent()) {if(selection===automaticSelectionRef.current && currentPdfRef.current===pdf && visiblePageRef.current===pageNumber) reportVision("preserved");return;}
+      if(!nextBlob){reportVision("error","No se pudo preparar la vista previa");return;}
+      cropRef.current=nextRectangle;
+      suggestedCropRef.current={...nextRectangle};
+      setCrop(nextRectangle);
+      setDetectedAlternatives(improved.alternatives);
+      redrawOverlay(nextRectangle);
+      replacePreview(nextBlob);
+      reportVision("applied");
+      setStatus(`Pregunta ${detection.number}: revisión visual aplicada automáticamente · ${improved.alternatives.length} alternativa(s). Comprueba los límites antes de guardar.`);
+    } catch (error) {
+      if (stillCurrent()) {reportVision("error","No se pudo preparar el recorte visual.");setStatus("No se pudo preparar el recorte visual. Se conserva la selección local.");}
     }
   }
 
@@ -4816,7 +5082,7 @@ function App() {
       return;
     }
 
-    if (pageNumber > 1) setPageNumber((p) => p - 1);
+    if (pageNumber > 1) {++automaticSelectionRef.current; setPageNumber((p) => p - 1);}
   }
 
   function nextPage() {
@@ -4828,6 +5094,7 @@ function App() {
     }
 
     if (pdf && pageNumber < pdf.numPages) {
+      ++automaticSelectionRef.current;
       setPageNumber((p) => p + 1);
     }
   }
@@ -4864,6 +5131,57 @@ function App() {
     }
     return true;
   });
+
+  // V36.8: one navigation surface for local and visual detections.
+  const currentVisualPage = visualPage?.pdf===pdf && visualPage?.page===pageNumber ? visualPage : null;
+  const navigationMap = new Map();
+  for (const item of examAnalysis) navigationMap.set(`${item.pageNumber}:${item.number}`, item);
+  if (pageDetectionsPage===pageNumber) {
+    for (const d of pageDetections) {
+      const key=`${pageNumber}:${d.number}`;
+      if(!navigationMap.has(key)) navigationMap.set(key,{...d,pageNumber});
+    }
+  }
+  if (visionEnabled && currentVisualPage) for(const q of currentVisualPage.questions||[]) {
+    const key=`${pageNumber}:${q.number}`;
+    if(!navigationMap.has(key)) navigationMap.set(key,{pageNumber,number:q.number,visualBox:q.box,alternatives:q.options});
+  }
+  const navigationItems=[...navigationMap.values()].sort((a,b)=>a.pageNumber-b.pageNumber || Number(a.number)-Number(b.number));
+  const navigationIndex=navigationItems.findIndex(item=>item.pageNumber===pageNumber && String(item.number)===String(questionNumber));
+  const navigationBlocked=addingContinuation||crossPageMode||saving||isDrawing||Boolean(pendingExamJump);
+  const selectedVisionStatus=questionVisionStatus?.pdf===pdf && questionVisionStatus?.page===pageNumber && questionVisionStatus?.number===String(questionNumber) && questionVisionStatus?.selection===automaticSelectionRef.current && crop ? questionVisionStatus : null;
+  const reviewBusy=visionEnabled && selectedVisionStatus?.state==="busy";
+  function navigateQuestion(direction) {
+    const target=navigationIndex>=0 ? navigationItems[navigationIndex+direction] : direction>0 ? navigationItems.find(i=>i.pageNumber>=pageNumber) : [...navigationItems].reverse().find(i=>i.pageNumber<=pageNumber);
+    if(target) openExamDetection(target,Boolean(target.needsReview || target.visualBox));
+  }
+  async function reviewSelectedWithGemini() {
+    if(!visionEnabled || navigationBlocked || reviewBusy || !cropRef.current || continuationBlocksRef.current.length || examAnalysisRunning || pageDetectionsPage!==pageNumber) return;
+    const matches=pageDetections.filter(d=>String(d.number)===String(questionNumber));
+    if(matches.length>1){setStatus("Numeración ambigua; revisa manualmente.");return;}
+    if((cropAdjusted || manuallyEditedAlternativesRef.current || manualCorrectAnswer!==null) && !window.confirm("¿Revisar esta pregunta con Gemini? Si hay una propuesta visual válida, podrá sustituir los ajustes actuales del recorte y las alternativas. Las preguntas ya guardadas no cambian."))return;
+    const rectangle=cropRef.current, selection=++automaticSelectionRef.current, interaction=teacherInteractionRef.current;
+    const number=String(questionNumber);
+    const report=(state,detail="")=>setQuestionVisionStatus({pdf,page:pageNumber,number,selection,state,detail});
+    const sameSelection=()=>selection===automaticSelectionRef.current && currentPdfRef.current===pdf && visiblePageRef.current===pageNumber;
+    const stillCurrent=()=>sameSelection() && interaction===teacherInteractionRef.current && cropRef.current===rectangle && visionEnabledRef.current && !crossPageModeRef.current && !addingContinuationRef.current && !cropInteractionRef.current && !continuationBlocksRef.current.length;
+    report("busy");setStatus(`Revisando con Gemini · pregunta ${number}…`);
+    try{
+      const result=await getVisionPage(pdf,pageNumber,readPortalSession());
+      if(!stillCurrent()){if(sameSelection())report("preserved");return;}
+      const q=result.questions?.find(v=>String(Number(v.number))===String(Number(number)));
+      const improved=q ? visualDetection(q) : null;
+      if(!improved?.crop || improved.source!=="gemini"){report(q?"checked":"no-match");setStatus("No hay una propuesta visual mejor validada. Se conserva la selección actual.");return;}
+      const nextRectangle={...improved.crop};
+      const nextBlob=await createCropBlob(nextRectangle);
+      if(!stillCurrent()){if(sameSelection())report("preserved");return;}
+      if(!nextBlob){report("error","No se pudo preparar la vista previa");return;}
+      cropRef.current=nextRectangle;suggestedCropRef.current={...nextRectangle};
+      setCrop(nextRectangle);setDetectedAlternatives(improved.alternatives);manuallyEditedAlternativesRef.current=false;setHasSuggestedCrop(true);setCropAdjusted(false);
+      redrawOverlay(nextRectangle);replacePreview(nextBlob);report("applied");
+      setStatus(`Pregunta ${number}: revisión visual aplicada. Comprueba los límites antes de guardar.`);
+    }catch(error){if(sameSelection()){report(stillCurrent()?"error":"preserved",error.message||"Gemini no disponible");if(stillCurrent())setStatus("No se pudo revisar con Gemini. Se conserva la selección actual.");}}
+  }
 
   const answeredKeyCount = savedQuestions.filter(
     (question) => /^[A-E]$/.test(String(question.correctAnswer || ""))
@@ -5761,11 +6079,11 @@ function App() {
             </section>
           ) : (
             <>
-              <section className="toolbar">
+              <section className="toolbar teacherPdfToolbar">
                 <div>
                   <strong>{fileName}</strong>
                   <span>
-                    Página {pageNumber} de {pdf.numPages} · {savedQuestions.length} pregunta(s) · {savedContexts.length} lectura(s)
+                    Página <select className="teacherPageSelect" aria-label="Ir a página del PDF" value={pageNumber} disabled={navigationBlocked || examAnalysisRunning || bulkSaveRunning || continuationBlocks.length>0} onChange={e=>{const target=Number(e.target.value); if(target!==pageNumber && (!cropRef.current || window.confirm("¿Cambiar de página? Se perderá la selección sin guardar."))){++automaticSelectionRef.current; ++teacherInteractionRef.current; setPageNumber(target);}}}>{Array.from({length:pdf.numPages},(_,i)=><option key={i+1} value={i+1}>{i+1}</option>)}</select> de {pdf.numPages} · {savedQuestions.length} pregunta(s) · {savedContexts.length} lectura(s)
                   </span>
                 </div>
                 <div className="toolbarActions">
@@ -5784,8 +6102,10 @@ function App() {
                       ◎ Analizar examen completo
                     </button>
                   )}
-                  <button onClick={previousPage} disabled={pageNumber === 1}>← Anterior</button>
-                  <button onClick={nextPage} disabled={pageNumber === pdf.numPages}>Siguiente →</button>
+                  {SHOW_DIAGNOSTICS && <>
+                    <button onClick={previousPage} disabled={pageNumber === 1}>← Anterior</button>
+                    <button onClick={nextPage} disabled={pageNumber === pdf.numPages}>Siguiente →</button>
+                  </>}
 
                   <button
                     className="backupExportButton"
@@ -5818,18 +6138,30 @@ function App() {
                 </div>
               </section>
 
+              <section className="solutionAnalysis" style={{padding:"12px 16px"}}>
+                <label><input type="checkbox" checked={visionEnabled} onChange={e=>{++teacherInteractionRef.current; visionEnabledRef.current=e.target.checked; setVisionEnabled(e.target.checked);}} /> Usar Gemini para revisar páginas difíciles y solucionarios</label>
+                {visionEnabled && <p><label><input type="checkbox" checked={visionFull} onChange={e=>setVisionFull(e.target.checked)} disabled={examAnalysisRunning}/> Revisar también páginas de confianza alta al analizar el examen completo (más solicitudes)</label></p>}
+                <p className="teacherPrivacyNotice">Las páginas necesarias se envían a Gemini. Usa material autorizado y sin datos personales.</p>
+              </section>
+              <SolutionAnalysis visionEnabled={visionEnabled} session={readPortalSession()} key={fileName} pdf={pdf} fileName={fileName} pdfjs={pdfjsLib} groupLines={groupTextItemsIntoLines} savedQuestions={savedQuestions} examAnalysis={examAnalysis} onCandidates={(candidates) => setSolutionReport(candidates ? {pdf, candidates} : null)} onApply={async (candidates, ambiguousNumbers) => {
+                const changed = await applySolutionKeys(fileName, candidates, ambiguousNumbers);
+                const byId = new Map(changed.map(item => [item.id, item.correctAnswer]));
+                setSavedQuestions(current => current.map(q => byId.has(q.id) ? {...q, correctAnswer: byId.get(q.id)} : q));
+                return changed.length;
+              }} />
+
               {(examAnalysisOpen || examAnalysisRunning || examAnalysis.length > 0) && (
                 <section className="examMapPanel">
                   <div className="examMapHeader">
                     <div>
-                      <p className="eyebrow">Análisis local del PDF</p>
+                      {SHOW_DIAGNOSTICS && <p className="eyebrow">Análisis local del PDF</p>}
                       <h2>Mapa del examen</h2>
                       <span>
                         {examAnalysis.length} pregunta(s) · {examHighConfidenceCount} confianza alta · {examReviewCount} para revisar
                       </span>
                     </div>
                     <div className="examMapHeaderActions">
-                      <span className="freeBadge">100% navegador</span>
+                      {SHOW_DIAGNOSTICS && <span className="freeBadge">100% navegador</span>}
 
                       {examAnalysis.length > 0 && (
                         <button
@@ -5989,6 +6321,7 @@ function App() {
                                     {item.missingLetters?.length
                                       ? ` · faltan ${item.missingLetters.join(", ")}`
                                       : ""}
+                                    {SHOW_DIAGNOSTICS && (item.source === "ocr" ? " · OCR" : item.source === "gemini" ? " · Gemini" : "")}{SHOW_DIAGNOSTICS && (item.visualComparison === "conflict" ? " · límites en conflicto" : item.visualComparison === "different" ? " · límites distintos" : "")}
                                   </small>
                                 </span>
                                 <span
@@ -5998,7 +6331,7 @@ function App() {
                                       : "examConfidence high"
                                   }
                                 >
-                                  {item.needsReview ? "Revisar" : "Alta"}
+                                  {visionEnabled && ((pendingExamJump?.forceVision && pendingExamJump.pageNumber===item.pageNumber && String(pendingExamJump.number)===String(item.number)) || (reviewBusy && pageNumber===item.pageNumber && String(questionNumber)===String(item.number))) ? "Revisando con Gemini…" : item.needsReview ? "Revisar" : "Alta"}
                                 </span>
                                 {isSaved && (
                                   <span className="examSavedBadge">✓ Guardada</span>
@@ -6040,7 +6373,7 @@ function App() {
                           )}
                           {examAnalysisMeta.pagesWithoutText > 0 && (
                             <span>
-                              {examAnalysisMeta.pagesWithoutText} pág. sin texto interno: requerirán recorte manual/OCR más adelante.
+                              {examAnalysisMeta.pagesWithoutText} pág. sin texto reconocible: requieren revisión o recorte manual.
                             </span>
                           )}
                           {examAnalysisMeta.errors > 0 && (
@@ -6055,16 +6388,18 @@ function App() {
                 </section>
               )}
 
-              <div className="workspace" ref={questionWorkspaceRef}>
+              <div className="workspace teacherCompactWorkspace" ref={questionWorkspaceRef}
+                onPointerDownCapture={()=>{++teacherInteractionRef.current;}}
+                onKeyDownCapture={()=>{++teacherInteractionRef.current;}}
+                onClickCapture={()=>{++teacherInteractionRef.current;}}
+                onChangeCapture={()=>{++teacherInteractionRef.current;}}>
                 <section className="pdfPanel">
                   <div className="panelHeader">
                     <div>
                       <h2>Página del examen</h2>
-                      <p>
-                        Elige qué estás trabajando y usa la detección automática como ayuda.
-                      </p>
+                      {SHOW_DIAGNOSTICS && <p>Elige qué estás trabajando y usa la detección automática como ayuda.</p>}
                     </div>
-                    <span>Detección V19.1</span>
+                    {SHOW_DIAGNOSTICS && <span>Detección híbrida · V36.9</span>}
                   </div>
 
                   <div className="pageModeBar">
@@ -6088,40 +6423,31 @@ function App() {
                         <div>
                           <strong>Detección automática de esta página</strong>
                           <span>
-                            {pageHasText
-                              ? `${pageDetections.length} pregunta(s) encontrada(s)`
+                            {pageOcrState === "busy" ? "Reconociendo imagen con OCR local…" : pageHasText
+                              ? `${pageDetections.length} pregunta(s) encontrada(s)${pageOcrState === "done" ? " mediante OCR · revisar" : ""}`
                               : "Sin texto seleccionable"}
                           </span>
                         </div>
-                        <span className="freeBadge">100% local</span>
+                        {SHOW_DIAGNOSTICS && <span className="freeBadge">{visionEnabled ? "Local + Gemini" : "100% local"}</span>}
                       </div>
 
-                      {pageDetections.length > 0 ? (
-                        <div className="detectedQuestionList">
-                          {pageDetections.map((detection, index) => (
-                            <button
-                              key={`${detection.number}-${index}`}
-                              onClick={() => applyDetectedQuestion(detection)}
-                              className="detectedQuestionButton"
-                            >
-                              <span className="detectedNumber">{detection.number}</span>
-                              <span className="detectedInfo">
-                                <b>Pregunta {detection.number}</b>
-                                <small>
-                                  {detection.alternatives.length} alternativa(s) · {detection.detectedLetters?.join(", ") || "sin letras"}{detection.missingLetters?.length ? ` · faltan ${detection.missingLetters.join(", ")}` : ""} · {detection.needsReview ? "revisar" : `confianza ${detection.confidence}`}
-                                </small>
-                              </span>
-                              <span className="detectedArrow">→</span>
-                            </button>
-                          ))}
+                      <div className="noDetectionMessage">
+                        <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+                          <button type="button" className="secondaryButton" disabled={navigationBlocked || (navigationIndex===0) || !navigationItems.some(i=>i.pageNumber<=pageNumber)} onClick={()=>navigateQuestion(-1)}>← Anterior pregunta</button>
+                          <strong>{navigationIndex>=0 ? `Pregunta ${questionNumber} · ${navigationIndex+1} de ${navigationItems.length}` : "Selecciona una pregunta"}</strong>
+                          <button type="button" className="secondaryButton" disabled={navigationBlocked || navigationIndex===navigationItems.length-1 || !navigationItems.some(i=>i.pageNumber>=pageNumber)} onClick={()=>navigateQuestion(1)}>Siguiente pregunta →</button>
+                          <select className="questionInput" aria-label="Ir a pregunta" value={navigationIndex>=0 ? String(navigationIndex):""} disabled={navigationBlocked} onChange={e=>{if(e.target.value!==""){const item=navigationItems[Number(e.target.value)];openExamDetection(item,Boolean(item.needsReview || item.visualBox));}}}>
+                            <option value="">Ir a pregunta…</option>
+                            {navigationItems.map((item,index)=><option key={`${item.pageNumber}:${item.number}`} value={index}>Pregunta {item.number} · Pág. {item.pageNumber}</option>)}
+                          </select>
                         </div>
-                      ) : (
-                        <div className="noDetectionMessage">
-                          {pageHasText
-                            ? "No detecté preguntas en esta página. Puedes recortar manualmente o guardarla como lectura."
-                            : "PDF escaneado o sin texto interno: utiliza el recorte manual por ahora."}
-                        </div>
-                      )}
+                        {!examAnalysis.length && <small>Para navegar por todo el examen, usa «Analizar examen completo».</small>}
+                        {visionEnabled && <p role="status" aria-live="polite">{pendingExamJump?.forceVision ? `Abriendo pregunta ${pendingExamJump.number} para revisar con Gemini…` : reviewBusy ? `Revisando con Gemini · pregunta ${questionNumber}… Puedes trabajar mientras tanto.` : selectedVisionStatus?.state==="applied" ? "Revisión con Gemini aplicada. Comprueba el recorte." : selectedVisionStatus?.state==="checked" ? "Gemini revisó la pregunta; se conserva el recorte local." : selectedVisionStatus?.state==="no-match" ? "Gemini no devolvió una propuesta válida para esta pregunta. Se conserva el recorte local." : selectedVisionStatus?.state==="preserved" ? "Revisión finalizada; se conservaron tus cambios." : selectedVisionStatus?.state==="error" ? `Gemini no disponible: ${selectedVisionStatus.detail}. Continúa localmente.` : currentVisualPage?.busy ? "Revisando página con Gemini…" : currentVisualPage?.error ? `Gemini no disponible: ${currentVisualPage.error}. Continúa localmente.` : currentVisualPage?.cacheHit ? "Análisis visual de página disponible en caché." : ""}</p>}
+                        {SHOW_DIAGNOSTICS && visionEnabled && currentVisualPage && !currentVisualPage.busy && !currentVisualPage.error && Number.isFinite(currentVisualPage.usage?.totalTokenCount) && <small>Tokens de la respuesta original: {currentVisualPage.usage.totalTokenCount.toLocaleString("es-PE")}{currentVisualPage.cacheHit ? " · resultado reutilizado, sin nueva solicitud desde esta operación" : ""}.</small>}
+                      </div>
+                      {pageDetectionsPage===pageNumber && pageDetections.some(d=>pageDetections.filter(other=>String(other.number)===String(d.number)).length>1) && <div className="noDetectionMessage"><strong>Numeración repetida: elige el recorte local específico</strong><div className="detectedQuestionList">{pageDetections.filter(d=>pageDetections.filter(other=>String(other.number)===String(d.number)).length>1).map((d,index)=><button type="button" key={`${d.number}-${index}`} className="detectedQuestionButton" disabled={navigationBlocked} onClick={()=>{if(!cropRef.current || window.confirm("¿Cambiar la selección actual?"))applyDetectedQuestion(d,true);}}>Pregunta {d.number} · {d.column||"local"} · opción {index+1}</button>)}</div></div>}
+                      {pageOcrState === "error" && <div className="noDetectionMessage" role="status">OCR no disponible: {pageOcrError} <button type="button" className="secondaryButton" disabled={Boolean(crop) || addingContinuation || examAnalysisRunning} onClick={() => setOcrRetry(v => v + 1)}>Reintentar OCR</button></div>}
+                      {!navigationItems.length && <div className="noDetectionMessage">No se detectaron preguntas. Puedes recortar manualmente o guardar la página como lectura.</div>}
                     </div>
                   )}
 
@@ -6217,6 +6543,12 @@ function App() {
                       : "La pregunta puede quedar sola, usar una lectura o continuar en otra página."}
                   </p>
 
+                  {visionEnabled && <div className="noDetectionMessage">
+                    <button type="button" className="secondaryButton" disabled={!crop || !questionNumber || navigationBlocked || reviewBusy || continuationBlocks.length>0 || examAnalysisRunning || pageDetectionsPage!==pageNumber} onClick={reviewSelectedWithGemini}>{reviewBusy ? "Revisando con Gemini…" : `Revisar pregunta${questionNumber ? ` ${questionNumber}` : ""} con Gemini`}</button>
+                    {reviewBusy && <p role="status">El recorte local está disponible mientras llega la revisión.</p>}
+                    {selectedVisionStatus?.state==="applied" && <p role="status">Revisión visual aplicada.</p>}
+                    {continuationBlocks.length>0 && <small>Se conservan los bloques añadidos manualmente.</small>}
+                  </div>}
                   <div className="previewBox">
                     {previewUrl ? (
                       <img src={previewUrl} alt="Vista previa del recorte" />
@@ -6233,9 +6565,10 @@ function App() {
                     <input
                       className="questionInput"
                       value={questionNumber}
-                      onChange={(e) =>
-                        setQuestionNumber(e.target.value.replace(/[^0-9A-Za-z.-]/g, ""))
-                      }
+                      onChange={(e) => {
+                        setCorrectAnswer(null);
+                        setQuestionNumber(e.target.value.replace(/[^0-9A-Za-z.-]/g, ""));
+                      }}
                       placeholder="Ej. 11"
                     />
                   </label>
@@ -6261,8 +6594,10 @@ function App() {
                       <strong>Respuesta correcta</strong>
                       <span>
                         {correctAnswer
-                          ? `Marcada: ${correctAnswer}`
-                          : "Puedes completarla ahora o después"}
+                          ? `${manualCorrectAnswer === null && suggestedAnswer ? "Detectada automáticamente" : "Marcada"}: ${correctAnswer}`
+                          : currentSolutionDecision && manualCorrectAnswer === null
+                            ? currentSolutionDecision.reason
+                            : "Puedes completarla ahora o después"}
                       </span>
                     </div>
 
@@ -6276,10 +6611,9 @@ function App() {
                               ? "answerChoice active"
                               : "answerChoice"
                           }
+                          aria-pressed={correctAnswer === letter}
                           onClick={() =>
-                            setCorrectAnswer((current) =>
-                              current === letter ? "" : letter
-                            )
+                            setCorrectAnswer(correctAnswer === letter ? "" : letter)
                           }
                         >
                           {letter}
@@ -6400,16 +6734,14 @@ function App() {
                     </button>
                   </div>
 
-                  {detectedAlternatives.length > 0 && (
-                    <div className="alternativesDetected">
-                      <strong>Opciones detectadas</strong>
-                      {detectedAlternatives.map((alternative) => (
-                        <div key={alternative.letter} className="alternativeRow">
-                          <span>{alternative.letter}</span>
-                          <p>{alternative.text || "Texto detectado"}</p>
-                        </div>
-                      ))}
-                    </div>
+                  {previewBlob && !addingContinuation && !crossPageDraft && (
+                    <AlternativeEditor key={`${pageNumber}:${questionNumber}`} alternatives={detectedAlternatives} onApply={options=>{
+                      manuallyEditedAlternativesRef.current=true;
+                      setDetectedAlternatives(options);
+                      if (crossPageModeRef.current) crossPageAlternativesRef.current = options;
+                      setCorrectAnswer(null);
+                      setStatus("Alternativas corregidas. Se ha reevaluado la clave con el solucionario disponible.");
+                    }}/>
                   )}
 
                   <div className="statusBox">{status}</div>

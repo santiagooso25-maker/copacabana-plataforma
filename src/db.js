@@ -1,3 +1,4 @@
+import { planSolutionAssignments } from "./services/solutionAssignment";
 const DB_NAME = "copacabana_recortador";
 const DB_VERSION = 2;
 const QUESTIONS = "questions";
@@ -338,5 +339,32 @@ export async function clearExamByPdf(pdfName) {
       db.close();
       reject(tx.error);
     };
+  });
+}
+
+// V34.3: apply only unambiguous, empty keys in a single IndexedDB transaction.
+export async function applySolutionKeys(pdfName, candidates, ambiguousNumbers = []) {
+  if (!pdfName || !Array.isArray(candidates) || !candidates.length) return [];
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(QUESTIONS, "readwrite");
+    const store = tx.objectStore(QUESTIONS);
+    const changed = [];
+    const request = store.index("pdfName").getAll(pdfName);
+    request.onsuccess = () => {
+      try {
+        const rows = request.result;
+        const byId = new Map(rows.map(row => [row.id, row]));
+        for (const item of planSolutionAssignments(candidates, rows, ambiguousNumbers)) {
+          if (item.state !== "ready") continue;
+          const row = byId.get(item.id);
+          if (!row || row.correctAnswer) continue;
+          store.put({ ...row, correctAnswer: item.letter, updatedAt: new Date().toISOString() });
+          changed.push({ id: item.id, correctAnswer: item.letter });
+        }
+      } catch (error) { tx.abort(); }
+    };
+    tx.oncomplete = () => { db.close(); resolve(changed); };
+    tx.onabort = () => { db.close(); reject(tx.error || new Error("No se pudieron guardar las claves.")); };
   });
 }

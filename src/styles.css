@@ -3009,3 +3009,7 @@ select.questionInput{appearance:auto}
     transition:none;
   }
 }
+
+/* V34.1: panel de análisis local, independiente del recortador. */
+.solutionAnalysis{background:#fff;border:1px solid #dfe5ed;border-radius:16px;padding:16px;margin:0 0 18px;box-shadow:0 8px 25px rgba(9,27,54,.04)}
+.solutionHead{display:flex;justify-content:space-between;align-items:center;gap:12px}.solutionHead h2{font-size:18px;margin:4px 0}.solutionHead p:not(.eyebrow),.solutionBody p{font-size:13px;color:#526276;line-height:1.5;margin:5px 0}.solutionHead button{flex-shrink:0}.solutionBody{border-top:1px solid #e5eaf0;margin-top:12px;padding-top:12px}.solutionActions{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}.solutionBody .solutionWarning{background:#fff8e7;border:1px solid #ead9a3;border-radius:8px;padding:9px;color:#765916}.solutionBody details{margin-top:12px}.solutionBody summary{cursor:pointer;font-weight:700;font-size:13px;padding:8px 0}.solutionTable{overflow:auto;max-height:420px}.solutionTable table{width:100%;border-collapse:collapse;font-size:12px;text-align:left}.solutionTable th,.solutionTable td{padding:8px;border-bottom:1px solid #e5eaf0;vertical-align:top}.solutionTable th{position:sticky;top:0;background:#f2f5f9}.solutionTable small{display:block;color:#778496;margin-top:3px}.solutionTable td:nth-child(2){min-width:130px;overflow-wrap:anywhere}@media(max-width:600px){.solutionHead{align-items:flex-start;flex-wrap:wrap}.solutionActions>*{flex:1 1 auto;text-align:center}}
