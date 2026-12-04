@@ -6,7 +6,7 @@ const supers = {'⁰':'0','¹':'1','²':'2','³':'3','⁴':'4','⁵':'5','⁶':'
 export function explicitMathSignature(value) {
   const s=String(value??'').normalize('NFC').trim().replace(/[−–—]/g,'-')
     .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+/g,m=>'^'+[...m].map(c=>supers[c]).join(''))
-    .replace(/\^\{([+-]?\d+)\}/g,'^$1').replace(/\s+/g,'');
+    .replace(/\^\{([+-]?\d+)\}|\^\(([+-]?\d+)\)/g,(_,a,b)=>'^'+(a??b)).replace(/\s+/g,'');
   if(!/\^/.test(s)||! /^[+-]?(?:\d+|\d*[a-zA-Z](?:\^[+-]?\d+)?)(?:[+-](?:\d+|\d*[a-zA-Z](?:\^[+-]?\d+)?))*$/.test(s))return '';
   return s;
 }
@@ -24,7 +24,7 @@ export function uniqueExplicitMathLetter(value, options) {
   return matches[0].letter;
 }
 export function shouldReviewExamPage({enabled,full=false,usedOcr=false,detections=[]}) {
-  return !!enabled && (usedOcr || !detections.length || detections.some(d=>d.needsReview) || full);
+  return !!enabled && (usedOcr || !detections.length || detections.some(d=>d.needsReview || d.missingLetters?.length || !["ABCD","ABCDE"].includes((d.detectedLetters||d.alternatives?.map(a=>a.letter)||[]).slice().sort().join(""))) || full);
 }
 function normalizedCrop(c,w,h){return c&&w>0&&h>0?[1000*c.y/h,1000*c.x/w,1000*(c.y+c.height)/h,1000*(c.x+c.width)/w]:null;}
 function intersection(a,b){return Math.max(0,Math.min(a[2],b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[3],b[3])-Math.max(a[1],b[1]));}

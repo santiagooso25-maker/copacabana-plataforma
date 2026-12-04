@@ -4,10 +4,11 @@ import {analyzeSolutionPages,groupSolutionLines} from './services/solutionAnalyz
 import {groupMixedSolutionLines} from './services/mixedSolutionAnalyzer';
 import {getOcrSolutionPageItems} from './services/ocrPage';
 import {getVisionPage,mergeVisualCandidates} from './services/geminiVision';
+import {mapQuestionKey} from './services/examNavigation';
 import {planSolutionAssignments} from './services/solutionAssignment';
 
-export default function SolutionAnalysis({pdf,fileName,pdfjs,groupLines,savedQuestions,examAnalysis=[],onApply,onCandidates,visionEnabled=false,session}) {
-  const [open,setOpen]=useState(false), [busy,setBusy]=useState(false), [progress,setProgress]=useState(''), [report,setReport]=useState(null), [error,setError]=useState('');
+export default function SolutionAnalysis({pdf,fileName,pdfjs,groupLines,savedQuestions,examAnalysis=[],onApply,onCandidates,visionEnabled=false,session,visionFull=true,selectedDraft=null}) {
+  const [open,setOpen]=useState(true), [busy,setBusy]=useState(false), [progress,setProgress]=useState(''), [report,setReport]=useState(null), [error,setError]=useState('');
   const generation=useRef(0);
   const [applied,setApplied]=useState(null), [showAll,setShowAll]=useState(true);
   const counts=new Map();
@@ -19,7 +20,7 @@ export default function SolutionAnalysis({pdf,fileName,pdfjs,groupLines,savedQue
   async function run(file) {
     const id=++generation.current;
     onCandidates?.(null);
-    setBusy(true);setError('');setReport(null);setApplied(null);setProgress('Abriendo documento…');
+    setOpen(true);setBusy(true);setError('');setReport(null);setApplied(null);setProgress('Abriendo documento…');
     let external=null;
     try {
       if(file)external=await pdfjs.getDocument({data:await file.arrayBuffer()}).promise;
@@ -53,8 +54,8 @@ export default function SolutionAnalysis({pdf,fileName,pdfjs,groupLines,savedQue
             if(!latest.current.visionEnabled)break;
             const local=result.candidates.filter(c=>c.page===p.page);
             // In independent solutions, inspect unrecognized pages as well.
-            if(!p.ocr&&!p.error&&local.length&&local.every(c=>!c.reviewOnly&&!c.duplicate))continue;
-            if(!file&&!p.ocr&&!p.error&&!local.length&&!/rpta|respuesta|clave|soluci[oó]n/i.test((p.lines||[]).map(l=>l.text).join(' ')))continue;
+            if(!visionFull && !p.ocr&&!p.error&&local.length&&local.every(c=>!c.reviewOnly&&!c.duplicate))continue;
+            if(!visionFull&&!file&&!p.ocr&&!p.error&&!local.length&&!/rpta|respuesta|clave|soluci[oó]n/i.test((p.lines||[]).map(l=>l.text).join(' ')))continue;
             setProgress(`Gemini · página ${p.page} de ${doc.numPages}…`);
             try{const v=await getVisionPage(doc,p.page,session);visual.push(...v.answers.map(a=>({...a,page:p.page})));result.visionPages++;if(v.cacheHit)result.visionCachedPages++;}
             catch(e){result.visionErrors++;setError(`Gemini: ${e.message}. Se conserva el análisis local.`);break;}
@@ -63,7 +64,7 @@ export default function SolutionAnalysis({pdf,fileName,pdfjs,groupLines,savedQue
           result.candidates=mergeVisualCandidates(result.candidates,visual);
         }
         setReport(result);
-        onCandidates?.(result.candidates);
+        onCandidates?.(result.candidates, {file:file||null,name:result.name});
         setProgress('Guardando claves inequívocas…');
         const {onApply:apply,ambiguousNumbers:blocked}=latest.current;
         const count=await apply(result.candidates,blocked);
@@ -85,9 +86,9 @@ export default function SolutionAnalysis({pdf,fileName,pdfjs,groupLines,savedQue
     finally{if(id===generation.current){setBusy(false);setProgress('');}}
   }
   return <section className="solutionAnalysis">
-    <div className="solutionHead"><div>{SHOW_DIAGNOSTICS && <p className="eyebrow">V36.9 · Claves automáticas, OCR y Gemini</p>}<h2>Reconocer examen y solucionario</h2><p>Marca automáticamente las claves inequívocas al recortar y las guarda al aprobar la pregunta. También completa las preguntas ya guardadas.</p>{report&&<p role="status"><strong>{saved} claves coincidentes · {review} para revisar · {pending} preguntas sin clave</strong></p>}</div><button type="button" className="secondaryButton" onClick={()=>setOpen(v=>!v)}>{open?'Ocultar':'Abrir análisis'}</button></div>
+    <div className="solutionHead"><div>{SHOW_DIAGNOSTICS && <p className="eyebrow">V36.16 · Claves automáticas, OCR y Gemini</p>}<h2>Analizar solucionario</h2>{report&&<p role="status"><strong>{saved} claves coincidentes · {review} para revisar · {pending} preguntas sin clave</strong></p>}</div><button type="button" className="secondaryButton" onClick={()=>setOpen(v=>!v)}>{open?'Ocultar':'Abrir análisis'}</button></div>
     {open&&<div className="solutionBody">
-      <div className="solutionActions"><button type="button" className="primaryButton" disabled={busy} onClick={()=>run(null)}>Analizar PDF actual</button><label className="secondaryButton">Analizar solucionario del mismo examen<input hidden type="file" accept="application/pdf,.pdf" disabled={busy} onChange={e=>{const f=e.target.files?.[0];e.target.value='';if(f)run(f);}}/></label>{busy&&!report&&<button type="button" className="secondaryButton" onClick={()=>{generation.current++;setBusy(false);setProgress('');}}>Cancelar</button>}</div>
+      <div className="solutionActions"><button type="button" className="primaryButton" disabled={busy} onClick={()=>run(null)}>Analizar PDF actual</button><label className="secondaryButton">Cargar solucionario (otro PDF)<input hidden type="file" accept="application/pdf,.pdf" disabled={busy} onChange={e=>{const f=e.target.files?.[0];e.target.value='';if(f)run(f);}}/></label>{busy&&!report&&<button type="button" className="secondaryButton" onClick={()=>{generation.current++;setBusy(false);setProgress('');}}>Cancelar</button>}</div>
       {busy&&<p role="status">{progress}</p>}{error&&<p role="alert">{error}</p>}
       {report&&<><p><strong>{report.name}</strong></p>{SHOW_DIAGNOSTICS && <><p><strong>Formato probable:</strong> {report.formats.join(' · ')}</p><p>{report.pages.length} páginas · {report.candidates.length} respuestas candidatas · {report.candidates.filter(c=>c.letter||c.sourceLetter).length} letras identificadas · {report.needsVisual} páginas sin texto suficiente o con error · {report.ocrPages} páginas procesadas con OCR · {report.visionPages||0} revisadas con Gemini ({report.visionCachedPages||0} reutilizadas) · {report.visionErrors||0} errores visuales</p></>}
       {report.needsVisual>0&&<p className="solutionWarning">Algunas páginas siguen sin texto suficiente o tuvieron un error de lectura. Revisa el PDF original.</p>}
@@ -96,7 +97,7 @@ export default function SolutionAnalysis({pdf,fileName,pdfjs,groupLines,savedQue
       {review>0&&<p className="solutionWarning">Revisa las coincidencias dudosas en la tabla y corrige las claves desde «Clave del examen».</p>}
       {missing>0&&<p>Al seleccionar una pregunta sin guardar, se marcará su clave si la coincidencia es inequívoca. Las dudas quedan para revisión.</p>}
       {ready>0&&!busy&&<button type="button" className="secondaryButton" onClick={applyRemaining}>Aplicar {ready} clave(s) pendientes</button>}
-      {report.candidates.length>0&&<details open><summary>Claves y revisión ({report.candidates.length})</summary><label><input type="checkbox" checked={showAll} onChange={e=>setShowAll(e.target.checked)}/> Mostrar también las claves guardadas</label><div className="solutionTable"><table><thead><tr><th>Pregunta</th><th>Clave / texto</th><th>Pág.</th><th>Estado</th></tr></thead><tbody>{report.candidates.map((c,i)=>{const d=decisions[i];if(!showAll&&d.state==='saved')return null;return <tr key={i}><td>{c.number}</td><td>{c.letter|| (c.sourceLetter?`${c.sourceLetter} · ${c.text}`:c.text)}{SHOW_DIAGNOSTICS && <small>{c.evidence}{c.ocr?' · OCR':''}{c.gemini?' · Gemini':''}</small>}</td><td>{c.page}</td><td>{d.state==='saved'?`Guardada: ${d.letter}`:d.reason}</td></tr>})}</tbody></table></div></details>}
+      {report.candidates.length>0&&<details open><summary>Claves y revisión ({report.candidates.length})</summary><label><input type="checkbox" checked={showAll} onChange={e=>setShowAll(e.target.checked)}/> Mostrar también las claves guardadas</label><div className="solutionTable"><table><thead><tr><th>Pregunta</th><th>Respuesta oficial</th><th>Clave</th><th>Pág.</th><th>Estado</th></tr></thead><tbody>{report.candidates.map((c,i)=>{const d=decisions[i];const item=examAnalysis.find(q=>String(Number(q.number))===String(Number(c.number)))||{number:c.number};const k=mapQuestionKey(item,report.candidates,savedQuestions,ambiguousNumbers,selectedDraft);const explicit=report.candidates.filter(x=>String(Number(x.number))===String(Number(c.number))).length===1&&!c.duplicate&&!c.reviewOnly&&!c.sourceConflict&&!ambiguousNumbers.includes(String(Number(c.number)))&&/^[A-E]$/.test(c.letter||'')?c.letter:'';const visualSuggestion=selectedDraft?.number===String(Number(c.number))?selectedDraft.visualKey:'';const key=selectedDraft?.number===String(Number(c.number))&&selectedDraft.conflict&&d.state!=="saved"?"":k?.letter||visualSuggestion||explicit;if(!showAll&&d.state==='saved')return null;return <tr key={i}><td>{c.number}</td><td>{c.letter|| (c.sourceLetter?`${c.sourceLetter} · ${c.text}`:c.text)}{SHOW_DIAGNOSTICS && <small>{c.evidenceVariants?.map(v=>`${v.gemini?'Gemini':'Local'}: ${v.letter||v.text}`).join(' · ')||c.evidence}{c.ocr?' · OCR':''}{c.gemini?' · Gemini':''}</small>}</td><td>{key?<span className="solutionKeyHighlight">{key}</span>:<span className="examKeyPending">—</span>}</td><td>{c.page}</td><td>{d.state==='saved'?`Guardada: ${d.letter}`:visualSuggestion?'Sugerida por Gemini':key?'Clave identificada':d.reason}</td></tr>})}</tbody></table></div></details>}
       {SHOW_DIAGNOSTICS && <details><summary>Diagnóstico por página</summary><div className="solutionTable"><table><thead><tr><th>Página</th><th>Patrón observado</th><th>Candidatas</th></tr></thead><tbody>{report.pages.map(p=><tr key={p.page}><td>{p.page}</td><td>{p.kind}</td><td>{p.candidates}</td></tr>)}</tbody></table></div></details>}</>}
     </div>}
   </section>;

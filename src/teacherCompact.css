@@ -14,3 +14,238 @@
 .teacherCompactWorkspace .noDetectionMessage p { margin: 6px 0 0; }
 .teacherPrivacyNotice { font-size: 12px; margin-bottom: 0; }
 @media (max-width:1000px) { .teacherPdfToolbar .toolbarActions { justify-content: flex-start; } }
+.examKeyBadge,.examKeyPending { font-size: 11px; font-weight: 700; white-space: nowrap; padding: 3px 7px; border-radius: 10px; }
+.examKeyBadge { background: #e6eef9; color: #14385d; }
+.examKeyPending { color: #64748b; }
+.examKeyBadge.suggested { background: #f0f4f9; border: 1px solid #d5dfed; }
+.examKeyLegend { margin: 8px 0; font-size: 11px; color: #53657c; }
+.examMapInfo { min-width: 0; }
+.examMapItem { flex-wrap: wrap; }
+
+/* V36.13: navegación compacta y panel derecho más limpio para el docente */
+.teacherCompactWorkspace .pageDetectionSummary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.teacherCompactWorkspace .pageDetectionSummary strong {
+  font-size: 12px;
+  color: #22324a;
+}
+.teacherCompactWorkspace .compactSelect {
+  margin-top: 0;
+  min-width: 220px;
+  max-width: 320px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+.teacherCompactWorkspace .compactMuted {
+  margin-top: 6px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+.teacherCompactWorkspace .reviewMiniToolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 8px 0 10px;
+}
+.teacherCompactWorkspace .miniQuestionNavigator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid #dfe5ed;
+  border-radius: 999px;
+  background: #f8fafc;
+}
+.teacherCompactWorkspace .miniQuestionNavigator span {
+  font-size: 11px;
+  font-weight: 800;
+  color: #475569;
+  min-width: 42px;
+  text-align: center;
+}
+.teacherCompactWorkspace .miniArrowButton {
+  width: 26px;
+  height: 26px;
+  border: 1px solid #d7dee8;
+  border-radius: 999px;
+  background: white;
+  color: #0a284d;
+  font-weight: 900;
+  cursor: pointer;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+.teacherCompactWorkspace .miniArrowButton:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+.teacherCompactWorkspace .geminiCompactBox {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+.teacherCompactWorkspace .geminiCompactButton {
+  border: 1px solid #cfe0ff;
+  border-radius: 999px;
+  background: linear-gradient(180deg,#eef5ff,#ddeafe);
+  color: #14385d;
+  padding: 7px 11px;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.teacherCompactWorkspace .geminiCompactButton:hover {
+  filter: brightness(.98);
+}
+.teacherCompactWorkspace .geminiCompactButton:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+.teacherCompactWorkspace .geminiCompactBox small {
+  font-size: 10px;
+  color: #64748b;
+}
+.teacherCompactWorkspace .compactFieldLabel {
+  margin-bottom: 9px;
+  font-size: 11px;
+}
+.teacherCompactWorkspace .compactInput {
+  margin-top: 5px;
+  padding: 9px 10px;
+  font-size: 13px;
+  min-height: 40px;
+}
+.teacherCompactWorkspace .currentAnswerHeader strong {
+  font-size: 11px;
+}
+.teacherCompactWorkspace .currentAnswerHeader span {
+  font-size: 9.5px;
+}
+.teacherCompactWorkspace .previewBox {
+  margin: 12px 0;
+}
+@media (max-width: 700px) {
+  .teacherCompactWorkspace .reviewMiniToolbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .teacherCompactWorkspace .geminiCompactBox {
+    align-items: stretch;
+  }
+  .teacherCompactWorkspace .geminiCompactButton {
+    width: 100%;
+    text-align: center;
+  }
+  .teacherCompactWorkspace .compactSelect {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+  }
+}
+
+
+/* V36.14: interfaz más parecida al flujo deseado por el profesor */
+.teacherPdfToolbar .teacherToolbarMetaRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 4px;
+}
+.teacherPdfToolbar .teacherPageNav {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  border: 1px solid #dfe5ed;
+  border-radius: 999px;
+  background: #f8fafc;
+}
+.teacherPdfToolbar .pageArrowButton {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid #d7dee8;
+  background: #fff;
+  color: #13243d;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+}
+.teacherPdfToolbar .pageArrowButton:disabled { opacity: .45; cursor: not-allowed; }
+.teacherPdfToolbar .teacherPageNav span { margin: 0; color: #4f5f74; font-size: 12px; }
+.teacherCompactWorkspace .pageDetectionSummary {
+  align-items: center;
+}
+.teacherCompactWorkspace .slimNavButton {
+  padding: 7px 10px !important;
+  min-height: 32px !important;
+  font-size: 11px !important;
+}
+.teacherCompactWorkspace .miniPageNavigator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid #dfe5ed;
+  border-radius: 999px;
+  background: #f8fafc;
+}
+.teacherCompactWorkspace .miniPageNavigator span {
+  font-size: 11px;
+  font-weight: 800;
+  color: #475569;
+  min-width: 68px;
+  text-align: center;
+}
+.teacherCompactWorkspace .reviewTitleRow h2 { margin-top: 2px; }
+.teacherCompactWorkspace .savedCounter {
+  font-size: 11px;
+  padding: 7px 10px;
+}
+.teacherCompactWorkspace .fieldLabel.compactFieldLabel > span[role="alert"] {
+  display: block;
+  margin-top: 5px;
+  font-size: 10px;
+}
+.teacherCompactWorkspace .currentAnswerBox { margin-top: 10px; }
+.teacherCompactWorkspace .currentAnswerOptions { margin-top: 8px; }
+.teacherCompactWorkspace .reviewPanel .continuationButton,
+.teacherCompactWorkspace .reviewPanel .nextPageButton,
+.teacherCompactWorkspace .reviewPanel .clearButton {
+  font-size: 12px;
+}
+@media (max-width: 700px) {
+  .teacherPdfToolbar .teacherToolbarMetaRow { align-items: stretch; }
+  .teacherCompactWorkspace .pageDetectionSummary { gap: 6px; }
+  .teacherCompactWorkspace .slimNavButton { flex: 1 1 100%; }
+}
+
+/* V36.15 — page arrows beside question navigation; Gemini beside number. */
+.teacherCompactWorkspace .pageDetectionSummary { display:flex; flex-wrap:nowrap; gap:6px; align-items:center; }
+.teacherCompactWorkspace .pageDetectionSummary .slimNavButton { flex:0 0 auto; white-space:nowrap; }
+.teacherCompactWorkspace .pageDetectionSummary strong { flex:0 0 auto; white-space:nowrap; font-size:11px; }
+.teacherCompactWorkspace .pageDetectionSummary .compactSelect { flex:1 1 100px; width:0; min-width:0; max-width:none; }
+.teacherCompactWorkspace .pageDetectionSummary .pdfPageArrow { flex:0 0 28px; width:28px; height:30px; min-height:30px; padding:0; color:#0b3056; background:#eef4fb; border-color:#cbd9e9; }
+.teacherCompactWorkspace .questionNumberGeminiRow { display:flex; align-items:flex-end; gap:8px; margin-bottom:9px; }
+.teacherCompactWorkspace .questionNumberGeminiRow .compactFieldLabel { flex:1; min-width:0; margin:0; }
+.teacherCompactWorkspace .questionNumberGeminiRow .geminiCompactBox { flex:0 0 auto; position:relative; align-items:center; }
+.teacherCompactWorkspace .questionNumberGeminiRow .geminiCompactButton { min-height:34px; width:auto; }
+.teacherCompactWorkspace .questionNumberGeminiRow .geminiCompactBox small { font-size:10px; }
+.teacherCompactWorkspace .reviewPanel .previewBox { margin:8px 0 12px; }
+@media(max-width:1100px){ .teacherCompactWorkspace .pageDetectionSummary { flex-wrap:wrap; } .teacherCompactWorkspace .pageDetectionSummary .compactSelect { min-width:100px; } }
+.solutionKeyHighlight{display:inline-grid;place-items:center;min-width:30px;min-height:26px;padding:3px 8px;border-radius:7px;background:#092342;color:#fff;font-weight:800;font-size:13px}
+/* V36.19: service errors must not shrink the question number input. */
+.teacherCompactWorkspace .questionNumberGeminiRow .geminiCompactBox { max-width:125px; min-width:0; }
+.teacherCompactWorkspace .questionNumberGeminiRow .geminiCompactBox small { max-width:100%; text-align:center; overflow-wrap:anywhere; }
+.teacherCompactWorkspace .questionNumberGeminiRow .compactFieldLabel { min-width:100px; }

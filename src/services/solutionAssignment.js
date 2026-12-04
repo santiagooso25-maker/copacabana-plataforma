@@ -1,3 +1,4 @@
+import {mathSignature,uniqueMathEvidenceLetter} from './mathEvidence.js';
 import {uniqueTextLetter} from './mixedSolutionAnalyzer.js';
 import {explicitMathSignature,uniqueExplicitMathLetter} from './visualReview.js';
 // Conservative, deterministic matching. No AI inference, no positional fallback.
@@ -13,16 +14,31 @@ export function planSolutionAssignments(candidates, questions, ambiguousNumbers 
     const n=numberOf(c.number), qs=byNumber.get(n)||[], cs=byCandidate.get(n)||[];
     const result=(state,reason,extra={})=>({state,reason,...extra});
     if(!n || c.duplicate || cs.length!==1 || blocked.has(n) || qs.length>1) return result('review','Numeración repetida o ambigua');
-    if(c.reviewOnly) return result('review',c.ocr?'OCR dudoso; verifica la respuesta original':'Expresión o estructura compleja; verifica la respuesta original');
-    if(c.mixed && !c.ocr && !c.letter && !c.sourceLetter && !(qs[0]?.id==='__draft__' && qs[0]?.alternatives?.length && qs[0].alternatives.every(o=>o.teacherEdited===true))) return result('review','Respuesta sin coincidencia única en el solucionario');
+    if(c.sourceConflict && !c.dualComparison) return result('review','Extracciones distintas; verifica la respuesta original');
+    if(c.reviewOnly && !c.dualComparison) return result('review',c.ocr?'OCR dudoso; verifica la respuesta original':'Expresión o estructura compleja; verifica la respuesta original');
     if(!qs.length) return result('missing','Sin pregunta guardada coincidente');
     const q=qs[0], opts=Array.isArray(q.alternatives)?q.alternatives:[];
     const letters=opts.map(a=>letterOf(a.letter)).sort().join('');
     if((c.ocr && letters!=='ABCDE') || (letters!=='ABCD' && letters!=='ABCDE')) return result('review','Alternativas incompletas; revisar');
+    const draftEdited=Math.max(opts.length,0)>0 && q?.id==='__draft__' && opts.every(o=>o.teacherEdited===true);
+    const mathLikeEvidence=Boolean(mathSignature(c.text) || c.mathCorroborated || c.dualComparison);
+    if(c.mixed && !c.ocr && !c.letter && !c.sourceLetter && !draftEdited && !mathLikeEvidence) return result('review','Respuesta sin coincidencia única en el solucionario');
+    // V36.13: una respuesta matemática puede ser válida aunque la clave
+    // no venga explícita en el solucionario, siempre que coincida de forma única
+    // con las alternativas de la pregunta guardada o del borrador actual.
     let letter=letterOf(c.letter);
+    if(c.dualComparison){
+      const [local,visual]=c.evidenceVariants||[];
+      const normalizedOptions=opts.map(a=>({...a,letter:letterOf(a.letter)}));
+      const visualLetter=uniqueMathEvidenceLetter(visual?.text,normalizedOptions,local?.text);
+      // Reordered/lost glyphs require independent, unique exact native match.
+      const localLetter=uniqueTextLetter(local?.text,normalizedOptions.map(o=>({...o,text:o.localText||''})));
+      if(!visualLetter || visualLetter!==localLetter) return result('review','Extracciones distintas; verifica la respuesta original');
+      letter=visualLetter;
+    }
     if(!letter && (c.mixed || c.numberedList)){
       const normalizedOptions=opts.map(a=>({...a,letter:letterOf(a.letter)}));
-      letter=c.gemini && explicitMathSignature(c.text) ? uniqueExplicitMathLetter(c.text,normalizedOptions) : uniqueTextLetter(c.text,normalizedOptions);
+      letter=(c.gemini || c.mathGeometry) && mathSignature(c.text) ? uniqueMathEvidenceLetter(c.text,normalizedOptions,c.localText) : uniqueTextLetter(c.text,normalizedOptions);
       if(!letter)return result('review','Respuesta textual sin coincidencia única en la pregunta guardada');
     }
     if(!letter){
@@ -60,4 +76,29 @@ export function draftSolutionDecision(candidates, number, alternatives, savedQue
   }
   const draft = {id:'__draft__',questionNumber:number,alternatives,correctAnswer:''};
   return planSolutionAssignments(matches, [draft], ambiguousNumbers)[0];
+}
+
+// A repeated detection is not necessarily a repeated printed heading. Only an
+// individually anchored crop can relax the map-level guard; bulk remains strict.
+export function selectedSolutionEvidence(candidates,number,alternatives,printedNumbers,blockedNumbers=[]){
+  const n=numberOf(number), rows=(candidates||[]).filter(c=>numberOf(c.number)===n);
+  if(!n||printedNumbers.length!==1||printedNumbers[0]!==n||!rows.length)return null;
+  const pages=new Set(rows.map(c=>c.page));
+  if(pages.size!==1||!Number.isInteger(rows[0].page))return null;
+  // Never resolve two incompatible official answers. Multiple agreeing readings
+  // on the same page may be verified visually, but not used for bulk assignment.
+  const opts=(alternatives||[]).map(o=>({...o,letter:letterOf(o.letter)}));
+  const hits=rows.map(c=>{
+    if(c.sourceConflict||c.reviewOnly)return '';
+    if(c.letter)return /^[A-E]$/.test(c.letter)&&opts.some(o=>o.letter===c.letter)?c.letter:'';
+    return mathSignature(c.text)?uniqueMathEvidenceLetter(c.text,opts,c.localText):uniqueTextLetter(c.text,opts);
+  });
+  const letters=new Set(hits.filter(Boolean));
+  if(letters.size>1)return null;
+  const explicit=rows.filter(c=>c.letter).map(c=>c.letter);
+  if(new Set(explicit).size>1)return null;
+  if(rows.length>1 && (hits.some(l=>!l)||letters.size!==1))return null;
+  const row=rows[0];
+  const decision=hits.every(Boolean)&&letters.size===1&&rows.every(c=>!c.duplicate&&!c.sourceConflict)?{state:'ready',letter:[...letters][0],reason:'Coincidencia individual con el solucionario'}:null;
+  return {row,decision};
 }
