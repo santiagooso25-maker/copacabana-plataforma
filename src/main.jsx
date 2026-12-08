@@ -1638,6 +1638,7 @@ function App() {
   const [contextTargetId, setContextTargetId] = useState("");
   const [saving, setSaving] = useState(false);
   const [savingContext, setSavingContext] = useState(false);
+  const readingRenderedPageRef = useRef(null);
   const [interactionMode, setInteractionMode] = useState("question");
   const [pageDetections, setPageDetections] = useState([]);
   const [detectedAlternatives, setDetectedAlternatives] = useState([]);
@@ -2462,6 +2463,7 @@ function App() {
     let cancelled = false;
 
     async function renderPage() {
+      readingRenderedPageRef.current = null;
       setPageOcrState("");
       setPageOcrError("");
       setPageDetectionsPage(null);
@@ -2551,6 +2553,7 @@ function App() {
         setCrossPageDraft(null);
 
         redrawOverlay(null);
+        readingRenderedPageRef.current = { pdf, pageNumber };
 
         if (!lines.length) {
           if (crossPageModeRef.current) setStatus(`Continuación de la pregunta ${questionNumber || ""}: selecciona únicamente la parte que continúa en la página ${pageNumber}.`);
@@ -3928,6 +3931,7 @@ function App() {
   }
 
   function handleCanvasDown(event) {
+    if (interactionMode === "context" && (savingContext || readingRenderedPageRef.current?.pdf !== pdf || readingRenderedPageRef.current?.pageNumber !== pageNumber)) return;
     if (crossPageModeRef.current) {
       beginCrossPageCrop(event);
     } else if (addingContinuationRef.current) {
@@ -4225,6 +4229,7 @@ function App() {
   }
 
   async function createFullPageContext() {
+    if (savingContext || isDrawing || !pdf || !fileName) return;
     if (!pdf || !fileName) return;
 
     try {
@@ -4245,9 +4250,9 @@ function App() {
       });
 
       setContextTitle("");
+      await refreshContexts(fileName);
       setContextTargetId(String(id));
       setQuestionContextId(String(id));
-      await refreshContexts(fileName);
       setStatus(`“${title}” guardado con la página ${pageNumber} completa.`);
     } catch (error) {
       console.error(error);
@@ -4258,6 +4263,8 @@ function App() {
   }
 
   async function createSelectionContext() {
+    if (savingContext || isDrawing || !pdf || !fileName) return;
+    if (readingRenderedPageRef.current?.pdf !== pdf || readingRenderedPageRef.current?.pageNumber !== pageNumber) return;
     if (!cropRef.current) {
       setStatus("Selecciona primero el área de la lectura o infografía.");
       return;
@@ -4266,7 +4273,9 @@ function App() {
     try {
       setSavingContext(true);
       const title = contextTitle.trim() || `Lectura ${savedContexts.length + 1}`;
-      const imageBlob = previewBlob || await createCropBlob();
+      const rectangle = { ...cropRef.current };
+      const imageBlob = await createCropBlob(rectangle);
+      if (!imageBlob) throw new Error("Recorte vacío");
 
       const id = await saveContext({
         pdfName: fileName,
@@ -4275,15 +4284,16 @@ function App() {
           pageNumber,
           imageBlob,
           sourceType: "selection",
-          crop: cropRef.current
+          crop: rectangle
         }],
         createdAt: new Date().toISOString()
       });
 
       setContextTitle("");
+      await refreshContexts(fileName);
       setContextTargetId(String(id));
       setQuestionContextId(String(id));
-      await refreshContexts(fileName);
+      clearCrop();
       setStatus(`“${title}” guardado usando la selección de la página ${pageNumber}.`);
     } catch (error) {
       console.error(error);
@@ -4294,6 +4304,7 @@ function App() {
   }
 
   async function appendCurrentPageToContext() {
+    if (savingContext || isDrawing || !pdf || !fileName) return;
     if (!contextTargetId) {
       setStatus("Selecciona primero la lectura a la que deseas añadir la página.");
       return;
@@ -4324,6 +4335,8 @@ function App() {
   }
 
   async function appendSelectionToContext() {
+    if (savingContext || isDrawing || !pdf || !fileName) return;
+    if (readingRenderedPageRef.current?.pdf !== pdf || readingRenderedPageRef.current?.pageNumber !== pageNumber) return;
     if (!contextTargetId) {
       setStatus("Selecciona primero la lectura.");
       return;
@@ -4335,18 +4348,21 @@ function App() {
 
     try {
       setSavingContext(true);
-      const imageBlob = previewBlob || await createCropBlob();
+      const rectangle = { ...cropRef.current };
+      const imageBlob = await createCropBlob(rectangle);
+      if (!imageBlob) throw new Error("Recorte vacío");
       const result = await addPageToContext(Number(contextTargetId), {
         pageNumber,
         imageBlob,
         sourceType: "selection",
-        crop: cropRef.current
+        crop: rectangle
       });
 
       if (result.duplicated) {
         setStatus(`Esta selección de la página ${pageNumber} ya está registrada en esa lectura.`);
       } else {
         await refreshContexts(fileName);
+        clearCrop();
         setStatus(`Selección de la página ${pageNumber} añadida a la lectura.`);
       }
     } catch (error) {
@@ -5178,17 +5194,23 @@ function App() {
   }
 
   function chooseQuestionMode() {
+    if (savingContext) return;
     setInteractionMode("question");
     setStatus("Modo pregunta: selecciona manualmente o usa una detección automática.");
   }
 
   function chooseContextMode() {
+    if (savingContext || navigationBlocked) return;
+    if (continuationBlocksRef.current.length) {
+      if (!window.confirm("¿Cambiar a lectura y descartar los bloques de pregunta sin guardar?")) return;
+      clearCrop();
+    }
     setInteractionMode("context");
     setStatus("Modo lectura: puedes guardar la página completa o una selección.");
   }
 
   function previousPage() {
-    if (!pdf || navigationBlocked || examAnalysisRunning || bulkSaveRunning || continuationBlocksRef.current.length) return;
+    if (!pdf || navigationBlocked || examAnalysisRunning || bulkSaveRunning || savingContext || continuationBlocksRef.current.length) return;
     const target = pageNumber + (-1);
     if (target < 1 || target > pdf.numPages) return;
     if (cropRef.current && !window.confirm("¿Cambiar de página? Se perderá la selección sin guardar.")) return;
@@ -5198,7 +5220,7 @@ function App() {
   }
 
   function nextPage() {
-    if (!pdf || navigationBlocked || examAnalysisRunning || bulkSaveRunning || continuationBlocksRef.current.length) return;
+    if (!pdf || navigationBlocked || examAnalysisRunning || bulkSaveRunning || savingContext || continuationBlocksRef.current.length) return;
     const target = pageNumber + (1);
     if (target < 1 || target > pdf.numPages) return;
     if (cropRef.current && !window.confirm("¿Cambiar de página? Se perderá la selección sin guardar.")) return;
@@ -6219,7 +6241,7 @@ function App() {
                   <div className="teacherToolbarMetaRow">
                     <div className="teacherPageNav" aria-label="Navegación entre páginas">
                       <span>
-                        Página <select className="teacherPageSelect" aria-label="Ir a página del PDF" value={pageNumber} disabled={navigationBlocked || examAnalysisRunning || bulkSaveRunning || continuationBlocks.length>0} onChange={e=>{const target=Number(e.target.value); if(target!==pageNumber && (!cropRef.current || window.confirm("¿Cambiar de página? Se perderá la selección sin guardar."))){++automaticSelectionRef.current; ++teacherInteractionRef.current; setPageNumber(target);}}}>{Array.from({length:pdf.numPages},(_,i)=><option key={i+1} value={i+1}>{i+1}</option>)}</select> de {pdf.numPages}
+                        Página <select className="teacherPageSelect" aria-label="Ir a página del PDF" value={pageNumber} disabled={navigationBlocked || examAnalysisRunning || bulkSaveRunning || savingContext || continuationBlocks.length>0} onChange={e=>{const target=Number(e.target.value); if(target!==pageNumber && (!cropRef.current || window.confirm("¿Cambiar de página? Se perderá la selección sin guardar."))){++automaticSelectionRef.current; ++teacherInteractionRef.current; setPageNumber(target);}}}>{Array.from({length:pdf.numPages},(_,i)=><option key={i+1} value={i+1}>{i+1}</option>)}</select> de {pdf.numPages}
                       </span>
                     </div>
                     <span>{savedQuestions.length} pregunta(s) · {savedContexts.length} lectura(s)</span>
@@ -6594,6 +6616,14 @@ function App() {
                   )}
 
                   {interactionMode === "context" && (
+                    <>
+                    <div className="autoDetectionBox">
+                      <div className="quickContextActions" style={{alignItems:"center", justifyContent:"space-between", display:"flex"}}>
+                        <button type="button" className="miniArrowButton pdfPageArrow" aria-label="Página anterior" title="Página anterior" disabled={pageNumber===1 || navigationBlocked || examAnalysisRunning || bulkSaveRunning || savingContext || continuationBlocks.length>0} onClick={previousPage}>←</button>
+                        <strong>Página {pageNumber} de {pdf.numPages}</strong>
+                        <button type="button" className="miniArrowButton pdfPageArrow" aria-label="Página siguiente" title="Página siguiente" disabled={pageNumber===pdf.numPages || navigationBlocked || examAnalysisRunning || bulkSaveRunning || savingContext || continuationBlocks.length>0} onClick={nextPage}>→</button>
+                      </div>
+                    </div>
                     <div className="quickContextBox">
                       <div>
                         <strong>Guardar lectura</strong>
@@ -6616,6 +6646,7 @@ function App() {
                         </button>
                       </div>
                     </div>
+                    </>
                   )}
 
                   {crossPageMode && (
@@ -6925,7 +6956,8 @@ function App() {
 
                       {savedContexts.length > 0 && (
                         <div className="appendQuick">
-                          <strong>¿Continúa en otra página?</strong>
+                          <strong>Bloques de continuación</strong>
+                          <p className="muted">Selecciona otra zona de esta página o navega a otra página y añádela a la misma lectura.</p>
                           <select
                             className="questionInput"
                             value={contextTargetId}
@@ -6938,11 +6970,15 @@ function App() {
                               </option>
                             ))}
                           </select>
+                          <small>{savedContexts.find(context => String(context.id) === String(contextTargetId))?.pages?.length || 0} bloque(s) guardados en esta lectura.</small>
                           <button
                             onClick={appendCurrentPageToContext}
                             disabled={!contextTargetId || savingContext}
                           >
                             + Añadir página {pageNumber} completa
+                          </button>
+                          <button type="button" onClick={appendSelectionToContext} disabled={!contextTargetId || !crop || savingContext || isDrawing}>
+                            + Añadir bloque seleccionado
                           </button>
                         </div>
                       )}
@@ -6960,7 +6996,7 @@ function App() {
                     <p className="eyebrow">Lecturas e infografías</p>
                     <h2>Lecturas del examen</h2>
                     <p>
-                      Una lectura puede ocupar una página completa, una selección o varias páginas.
+                      Una lectura puede contener varios bloques de una misma página o de distintas páginas.
                     </p>
                   </div>
                   <span className="contextCount">{savedContexts.length} lectura(s)</span>
@@ -6998,9 +7034,9 @@ function App() {
 
                 <div className="appendBox">
                   <div>
-                    <strong>Añadir otra página a la misma lectura</strong>
+                    <strong>Añadir bloques a la misma lectura</strong>
                     <p>
-                      Úsalo cuando una lectura continúa en la página siguiente.
+                      Añade otra selección de esta página o de otra página a la lectura existente.
                     </p>
                   </div>
 
@@ -7028,7 +7064,7 @@ function App() {
                       onClick={appendSelectionToContext}
                       disabled={!contextTargetId || !crop || savingContext}
                     >
-                      + Selección actual
+                      + Añadir bloque seleccionado
                     </button>
                   </div>
                 </div>
@@ -7055,7 +7091,7 @@ function App() {
                         <div className="contextMeta">
                           <strong>{context.title}</strong>
                           <span>
-                            {(context.pages || []).length} página(s) · PDF pág.{" "}
+                            {(context.pages || []).length} bloque(s) · PDF pág.{" "}
                             {(context.pages || [])
                               .map((page) => page.pageNumber)
                               .join(", ")}

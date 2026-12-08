@@ -177,8 +177,12 @@ export function addPageToContext(id, pageData) {
 
       const pages = Array.isArray(row.pages) ? [...row.pages] : [];
       const alreadyExists = pages.some((page) =>
-        page.pageNumber === pageData.pageNumber &&
-        page.sourceType === pageData.sourceType
+        Number(page.pageNumber) === Number(pageData.pageNumber) &&
+        page.sourceType === pageData.sourceType &&
+        (pageData.sourceType !== "selection" ||
+          (page.crop && pageData.crop && ["x", "y", "width", "height"].every(
+            key => Math.abs(Number(page.crop[key]) - Number(pageData.crop[key])) < 2
+          )))
       );
 
       if (alreadyExists) {
