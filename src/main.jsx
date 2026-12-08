@@ -1,8 +1,10 @@
+import { partialPublication, summarizeResults, bulkOptionCount, bulkFailureNeedsReview, sameDetection, samePageNumber, visibleDetections, suppressFallback, shortcutAction } from "./services/teacherTools";
+import { sequenceReport, auditPlan, mergeAuditPage, marginAnchors, cropBox, groupedNumbers, completeOptions, questionId, instructionOnlyPage } from "./services/sequenceAudit";
 import EvaluationTemplates from "./EvaluationTemplates";
 import {evaluationDraft} from "./services/evaluationTemplates";
 import {reusableKey, reconcileKeys, enrichCropOptions} from "./services/retainedKey";
 import {withLocalEvidence} from './services/mathEvidence';
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import * as pdfjsLib from "pdfjs-dist";
 import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
@@ -608,7 +610,7 @@ function extractAlternativesInsideCrop(rawItems, crop) {
 }
 
 function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
-  if (!lines.length || !canvasWidth || !canvasHeight) return [];
+  if (!lines.length || !canvasWidth || !canvasHeight || instructionOnlyPage(rawItems)) return [];
 
   // Separate columns BEFORE joining rows when explicit numbered headings
   // establish two independent lanes in a worked-solutions document.
@@ -616,7 +618,9 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
   const leftHeads = structural.filter(i => i.x < canvasWidth * .30);
   const rightHeads = structural.filter(i => i.x > canvasWidth * .49 && i.x < canvasWidth * .72);
   const independentLanes = structural.some(i => /^RESOLUCI/i.test(i.text)) && leftHeads.length > 0 && rightHeads.length > 0;
-  if (independentLanes) {
+  const bareAnchors=marginAnchors(rawItems,canvasWidth,canvasHeight);
+  const bareTwoLanes=bareAnchors.filter(a=>a.lane==="left").length>=2 && bareAnchors.filter(a=>a.lane==="right").length>=2;
+  if (independentLanes || bareTwoLanes) {
     const left = rawItems.filter(i => i.x + i.width / 2 < canvasWidth / 2);
     const right = rawItems.filter(i => i.x + i.width / 2 >= canvasWidth / 2);
     lines = [...groupTextItemsIntoLines(left), ...groupTextItemsIntoLines(right)];
@@ -632,7 +636,7 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
   // pages such as Questions 20–23.
   const hasLeft = centers.some((value) => value < canvasWidth * 0.45);
   const hasRight = centers.some((value) => value > canvasWidth * 0.55);
-  let twoColumns = independentLanes || (hasLeft && hasRight);
+  let twoColumns = independentLanes || bareTwoLanes || (hasLeft && hasRight);
   let columnSplitX = canvasWidth / 2;
   let columnDetectionMode = twoColumns ? "classic" : "single";
 
@@ -1116,13 +1120,14 @@ function buildPageDetections(lines, rawItems, canvasWidth, canvasHeight) {
       confidence = "media";
     }
 
+    const grouped=groupedNumbers([{...detection,auditBox:cropBox(detection.crop,canvasWidth,canvasHeight)}],bareAnchors).length>0;
     return {
       ...detection,
       detectedLetters,
       missingLetters,
       expectedAlternativeCount: expectedRank || null,
-      confidence,
-      needsReview: confidence !== "alta"
+      confidence:grouped?"revisar":confidence,
+      needsReview: confidence !== "alta" || grouped
     };
   });
 
@@ -1321,12 +1326,6 @@ function App() {
   const [teacherCoursesError, setTeacherCoursesError] = useState("");
   const [selectedTeacherCourse, setSelectedTeacherCourse] = useState(null);
   const [teacherResults, setTeacherResults] = useState([]);
-  const [teacherResultsSummary, setTeacherResultsSummary] = useState({
-    total: 0,
-    examenes: 0,
-    promedioNota: 0,
-    promedioPorcentaje: 0
-  });
   const [teacherResultsLoading, setTeacherResultsLoading] = useState(false);
   const [teacherResultsError, setTeacherResultsError] = useState("");
   const [teacherResultsSearch, setTeacherResultsSearch] = useState("");
@@ -1398,6 +1397,8 @@ function App() {
         matchesSearch
       );
     });
+
+  const teacherResultsSummary = summarizeResults(filteredTeacherResults);
 
   function openTeacherCourse(course) {
     setSelectedTeacherCourse(course);
@@ -1480,14 +1481,6 @@ function App() {
         data.results || []
       );
 
-      setTeacherResultsSummary(
-        data.summary || {
-          total: 0,
-          examenes: 0,
-          promedioNota: 0,
-          promedioPorcentaje: 0
-        }
-      );
     } catch (error) {
       setTeacherResults([]);
       setTeacherResultsError(
@@ -1686,7 +1679,9 @@ function App() {
 
   // V15: mapa completo del examen. Solo conserva metadatos ligeros;
   // las páginas se analizan en el navegador y no se suben a ningún servidor.
-  const [examAnalysis, setExamAnalysis] = useState([]);
+  const [rawExamAnalysis, setExamAnalysis] = useState([]);
+  const [discardedDetections, setDiscardedDetections] = useState([]);
+  const examAnalysis = useMemo(()=>visibleDetections(rawExamAnalysis, discardedDetections),[rawExamAnalysis, discardedDetections]);
   const [examAnalysisOpen, setExamAnalysisOpen] = useState(false);
   const [examAnalysisRunning, setExamAnalysisRunning] = useState(false);
   const [examAnalysisFilter, setExamAnalysisFilter] = useState("all");
@@ -1946,19 +1941,24 @@ function App() {
       return;
     }
 
+    const publishQuestions = publication.eligible;
+    const publishContexts = savedContexts.filter(c=>publishQuestions.some(q=>q.contextId != null && String(q.contextId)===String(c.id)));
+    if (!preview && (publication.pending || publication.excluded || configuredMissingCount || savedSequenceConflict)) {
+      if (!window.confirm(`Se publicarán ${publishQuestions.length} pregunta(s) guardadas con clave. ${publication.pending} detección(es) sin guardar; ${publication.excluded} guardada(s) sin clave válida quedan fuera. ${configuredMissingCount ? `El modelo sugiere ${configuredQuestionCount} preguntas. ` : ""}¿Continuar con este examen?`)) return;
+    }
     try {
       setStudentPublishBusy(true);
       setStudentPublishProgress({
         current: 0,
-        total: Math.max(1, savedQuestions.length),
+        total: Math.max(1, publishQuestions.length),
         label: "Preparando examen"
       });
 
       const studentPackage = await buildStudentPackage({
         fileName,
         examConfig,
-        savedQuestions,
-        savedContexts,
+        savedQuestions: publishQuestions,
+        savedContexts: publishContexts,
         onProgress: setStudentPublishProgress
       });
 
@@ -1971,15 +1971,15 @@ function App() {
       }
 
       setStudentPublishProgress({
-        current: Math.max(1, savedQuestions.length),
-        total: Math.max(1, savedQuestions.length),
+        current: Math.max(1, publishQuestions.length),
+        total: Math.max(1, publishQuestions.length),
         label: "Publicando para alumnos"
       });
 
       const session = readPortalSession();
 
       const answerKey =
-        savedQuestions.map((question) => ({
+        publishQuestions.map((question) => ({
           key: `q-${String(
             question.id
           )}`,
@@ -1988,7 +1988,7 @@ function App() {
           ),
           answer: String(
             question.correctAnswer || ""
-          ).toUpperCase()
+          ).trim().toUpperCase()
         }));
 
       const result = await platformService.publishTeacherExam(
@@ -2415,6 +2415,7 @@ function App() {
       setDetectedAlternatives([]);
       setInteractionMode("question");
       setExamAnalysis([]);
+      setDiscardedDetections([]);
       setExamAnalysisOpen(false);
       setExamAnalysisRunning(false);
       setExamAnalysisFilter("all");
@@ -2604,7 +2605,7 @@ function App() {
   // Visual review is opt-in once per teacher workspace. It never modifies an
   // existing manual crop, local detection or stored image.
   useEffect(() => {
-    if (!visionEnabled || !pdf || pageDetectionsPage !== pageNumber || pageOcrState === "busy" || examAnalysisRunning || crossPageMode) return;
+    if (!visionEnabled || !pdf || pageDetectionsPage !== pageNumber || pageOcrState === "busy" || examAnalysisRunning || crossPageMode || instructionOnlyPage(pageTextItems)) return;
     const forced = visualRequestRef.current?.pdf === pdf && visualRequestRef.current?.page === pageNumber && visualRequestRef.current?.retry === visualRetry;
     const needs = visionFull || pageOcrState === "done" || pageOcrState === "error" || !pageDetections.length || pageDetections.some(d => d.needsReview || d.missingLetters?.length || !["ABCD","ABCDE"].includes((d.detectedLetters||d.alternatives?.map(a=>a.letter)||[]).slice().sort().join("")));
     if (!needs && !forced) return;
@@ -2627,6 +2628,7 @@ function App() {
     const matches=pageDetections.filter(d=>String(d.number)===String(item.number));
     if (addingContinuationRef.current || crossPageModeRef.current) {setPendingExamJump(null);return;}
     setPendingExamJump(null);
+    if(visionEnabled && item.auditRecovered && item.visualBox){const d=visualDetection({number:item.number,box:item.visualBox,options:item.alternatives});if(d){applyDetectedQuestion(d,true);return;}}
     if(matches.length===1){applyDetectedQuestion(matches[0],false,item.forceVision);return;}
     if(visionEnabled && matches.length===0){
       const visual=visualPage?.pdf===pdf && visualPage?.page===pageNumber ? visualPage.questions?.find(q=>String(q.number)===String(item.number)) : null;
@@ -4174,7 +4176,7 @@ function App() {
       const next = nextUnsavedDetection(navigationItems, refreshed || [], cleanNumber, origin?.pageNumber || pageNumber);
       if (next) {
         // Schedule the real crop selection after React commits the save cleanup.
-        setPendingExamJump({pageNumber:next.pageNumber,number:next.number,visualBox:next.visualBox,alternatives:next.alternatives,forceVision:Boolean(next.needsReview||next.visualBox)});
+        setPendingExamJump({pageNumber:next.pageNumber,number:next.number,visualBox:next.visualBox,auditRecovered:next.auditRecovered,alternatives:next.alternatives,forceVision:Boolean(next.needsReview||next.visualBox)});
         setPageNumber(next.pageNumber);
         setStatus(`Pregunta ${cleanNumber} guardada. Abriendo pregunta ${next.number}…`);
       } else {
@@ -4496,6 +4498,9 @@ function App() {
     );
 
     const collected = [];
+    const auditPages = new Map();
+    const expected = questionId(examConfig.evaluation?.expectedQuestions);
+    const optionCount = Number(examConfig.evaluation?.optionCount)||0;
     let pagesWithoutText = 0;
     let pagesWithTextNoQuestions = 0;
     let errors = 0;
@@ -4555,10 +4560,13 @@ function App() {
           }
           if (examAnalysisCancelRef.current || currentPdfRef.current !== pdf) break;
 
+          const instructionsOnly=instructionOnlyPage(mappedItems);
           const nativeDetections = lines.length ? buildPageDetections(lines,mappedItems,viewport.width,viewport.height) : [];
           let detections = usedOcr ? markOcrReview(nativeDetections) : nativeDetections;
+          const anchors=marginAnchors(mappedItems,viewport.width,viewport.height);
+          if(!instructionsOnly)auditPages.set(pageIndex,{anchors});
           let visualForKeys=[];
-          if (!visionFailed && shouldReviewExamPage({enabled:visionEnabledRef.current,full:visionFullRef.current,usedOcr,detections})) {
+          if (!instructionsOnly && !visionFailed && shouldReviewExamPage({enabled:visionEnabledRef.current,full:visionFullRef.current,usedOcr,detections})) {
             setStatus(`Gemini revisando página ${pageIndex} de ${pdf.numPages}…`);
             try {
               const v=await getVisionPage(pdf,pageIndex,readPortalSession());
@@ -4578,7 +4586,7 @@ function App() {
               const heads=namedQuestionNumbers(mappedItems.filter(i=>i.x+i.width/2>=box.x&&i.x+i.width/2<=box.x+box.width&&i.top+i.height/2>=box.y&&i.top+i.height/2<=box.y+box.height));
               if(heads.length===1 && String(Number(heads[0]))===String(Number(detection.number))) keyAlternatives=withLocalEvidence(visual.options,extractAlternativesInsideCrop(mappedItems,box));
             }
-            collected.push({pageNumber:pageIndex,number:detection.number,printedHeading:usedOcr?null:namedQuestionNumbers(mappedItems).includes(String(Number(detection.number))),keyAlternatives,alternatives:detection.alternatives||[],detectedLetters:detection.detectedLetters||[],missingLetters:detection.missingLetters||[],confidence:detection.confidence||"revisar",needsReview:Boolean(detection.needsReview),column:detection.column||"single",source:detection.source||(usedOcr?"ocr":"pdf"),visualBox:detection.visualBox||null,visualComparison:detection.visualComparison||null});
+            collected.push({pageNumber:pageIndex,number:detection.number,printedHeading:usedOcr?null:namedQuestionNumbers(mappedItems).includes(String(Number(detection.number))),keyAlternatives,alternatives:detection.alternatives||[],detectedLetters:detection.detectedLetters||[],missingLetters:detection.missingLetters||[],confidence:detection.confidence||"revisar",needsReview:Boolean(detection.needsReview),column:detection.column||"single",source:detection.source||(usedOcr?"ocr":"pdf"),visualBox:detection.visualBox||null,auditBox:detection.visualBox||cropBox(detection.crop,viewport.width,viewport.height),visualComparison:detection.visualComparison||null});
           });
         } catch (pageError) {
           console.error(`Error analizando página ${pageIndex}`, pageError);
@@ -4614,13 +4622,43 @@ function App() {
       }
 
       if (currentPdfRef.current !== pdf) return;
+      // V37.3: look for omitted numbers after the first pass. Only revisit suspect pages.
+      const plan=auditPlan(collected,auditPages,expected);
+      let auditReviewed=0;
+      if(!examAnalysisCancelRef.current && visionEnabledRef.current && !visionFailed){
+        for(const task of plan.pages){
+          if(examAnalysisCancelRef.current || currentPdfRef.current!==pdf || !visionEnabledRef.current)break;
+          setStatus(`Auditoría de secuencia: Gemini revisando página ${task.page} (${task.numbers.join(", ")})…`);
+          try{
+            const visual=await getVisionPage(pdf,task.page,readPortalSession(),{audit:true});
+            if(examAnalysisCancelRef.current || currentPdfRef.current!==pdf || !visionEnabledRef.current)break;
+            const own=collected.filter(q=>q.pageNumber===task.page);
+            const repaired=mergeAuditPage(own,visual.questions,auditPages.get(task.page).anchors,task.numbers,expected,optionCount);
+            // A number recovered on another page is a conflict, not an automatic reassignment.
+            const other=collected.filter(q=>q.pageNumber!==task.page);
+            const next=[...other,...repaired.map(q=>({...q,pageNumber:task.page}))].sort((a,b)=>a.pageNumber-b.pageNumber||Number(a.number)-Number(b.number));
+            const duplicates=new Set(sequenceReport(next,expected).duplicates);
+            collected.splice(0,collected.length,...next.map(q=>duplicates.has(questionId(q.number))?{...q,needsReview:true,confidence:"revisar"}:q));
+            auditReviewed++;setExamAnalysis([...collected]);
+          }catch(error){visionFailed=true;console.warn("Auditoría Gemini interrumpida",error.message);break;}
+        }
+      }
+      if(currentPdfRef.current!==pdf)return;
+      // Keep grouped/duplicated native detections flagged even when Gemini is disabled.
+      const remainingReport=sequenceReport(visibleDetections(collected,discardedDetections),expected);
+      const duplicateSet=new Set(remainingReport.duplicates);
+      for(let i=0;i<collected.length;i++){
+        const q=collected[i],anchors=auditPages.get(q.pageNumber)?.anchors||[];
+        if(duplicateSet.has(questionId(q.number))||groupedNumbers([q],anchors).length)collected[i]={...q,needsReview:true,confidence:"revisar"};
+      }
+      setExamAnalysis([...collected]);
       const wasCancelled = examAnalysisCancelRef.current;
       const reviewCount = collected.filter((item) => item.needsReview).length;
 
       setStatus(
         wasCancelled
           ? `Análisis detenido: ${collected.length} pregunta(s) encontradas hasta ahora.`
-          : `Análisis completo: ${collected.length} pregunta(s) encontradas · ${reviewCount} para revisar.${visionEnabled ? ` Gemini: ${visualReviewed} página(s) revisadas.${visionFailed ? " No disponible en parte del análisis; se conservó el método local." : ""}` : ""}`
+          : `Análisis completo: ${collected.length} pregunta(s) encontradas · ${reviewCount} para revisar.${visionEnabled ? ` Gemini: ${visualReviewed} página(s) revisadas + ${auditReviewed} de auditoría.${visionFailed ? " No disponible en parte del análisis; se conservó el método local." : ""}` : ""}`
       );
     } finally {
       if (currentPdfRef.current === pdf) {
@@ -4724,32 +4762,20 @@ function App() {
   }
 
   async function saveRemainingHighConfidenceQuestions() {
-    if (!pdf || bulkSaveRunning || !examAnalysis.length) return;
+    if (!pdf || bulkSaveRunning || examAnalysisRunning || !examAnalysis.length) return;
 
     const savedNumbers = new Set(
       savedQuestions.map((question) =>
-        String(question.questionNumber)
+        String(questionId(question.questionNumber)||question.questionNumber)
       )
     );
 
-    const pendingReview = examAnalysis.filter(
-      (item) =>
-        item.needsReview &&
-        !savedNumbers.has(String(item.number))
-    );
-
-    if (pendingReview.length > 0) {
-      setStatus(
-        `Todavía faltan ${pendingReview.length} pregunta(s) por revisar. Corrígelas antes de guardar el resto automáticamente.`
-      );
-      return;
-    }
 
     const remaining = examAnalysis
       .filter(
         (item) =>
           !item.needsReview &&
-          !savedNumbers.has(String(item.number))
+          !savedNumbers.has(String(questionId(item.number)||item.number))
       )
       .sort((a, b) => {
         if (a.pageNumber !== b.pageNumber) {
@@ -4772,7 +4798,7 @@ function App() {
     }
 
     const confirmed = window.confirm(
-      `Se guardarán ${remaining.length} pregunta(s) de confianza alta en el orden del examen.\n\nTodo se procesará localmente en este navegador. ¿Continuar?`
+      `Se guardarán ${remaining.length} pregunta(s) de confianza alta. Las demás quedarán pendientes. ¿Continuar?`
     );
 
     if (!confirmed) return;
@@ -4856,23 +4882,10 @@ function App() {
                 detection.crop
               );
 
-            const detectedLetters = new Set(
-              strictAlternatives.map((alternative) =>
-                alternative.letter
-              )
-            );
-
-            const hasFiveOptions =
-              ["A", "B", "C", "D", "E"].every((letter) =>
-                detectedLetters.has(letter)
-              );
-
-            // Seguridad: si durante el guardado la detección cambia,
-            // NO se guarda silenciosamente. Se devuelve a revisión.
-            if (!hasFiveOptions) {
-              throw new Error(
-                "No se confirmaron las cinco opciones A-E"
-              );
+            const auditAnchors=marginAnchors(pageData.mappedItems,pageData.canvas.width,pageData.canvas.height);
+            if(groupedNumbers([{number:item.number,auditBox:cropBox(detection.crop,pageData.canvas.width,pageData.canvas.height)}],auditAnchors).length)throw new Error("El recorte contiene otro encabezado de pregunta");
+            if (!bulkOptionCount(strictAlternatives,0)) {
+              throw new Error("No se confirmó un conjunto completo de alternativas A–D o A–E");
             }
 
             const imageBlob = await cropCanvasToBlob(
@@ -4913,7 +4926,7 @@ function App() {
             failed.push({
               pageNumber: item.pageNumber,
               number: item.number,
-              reason: error?.message || "Necesita revisión"
+              reason: error?.message || "Necesita revisión", configuration: Boolean(error?.configuration)
             });
           }
 
@@ -4936,12 +4949,12 @@ function App() {
 
       if (failed.length) {
         const failedNumbers = new Set(
-          failed.map((item) => String(item.number))
+          failed.filter(bulkFailureNeedsReview).map((item) => `${item.pageNumber}:${questionId(item.number)}`)
         );
 
         setExamAnalysis((current) =>
           current.map((item) =>
-            failedNumbers.has(String(item.number))
+            failedNumbers.has(`${item.pageNumber}:${questionId(item.number)}`)
               ? {
                   ...item,
                   needsReview: true,
@@ -4952,11 +4965,8 @@ function App() {
         );
 
         setBulkSaveFailed(failed);
-        setExamAnalysisFilter("review");
-
-        setStatus(
-          `Guardado automático terminado. ${remaining.length - failed.length} guardada(s) y ${failed.length} devuelta(s) a revisión por seguridad.`
-        );
+        if(failedNumbers.size) setExamAnalysisFilter("review");
+        setStatus(`Guardado automático terminado. ${remaining.length-failed.length} guardada(s); ${failed.length} pendientes. Consulta el motivo en el mapa.`);
       } else {
         setBulkSaveFailed([]);
         setStatus(
@@ -5009,6 +5019,7 @@ function App() {
       pageNumber: item.pageNumber,
       number: item.number,
       visualBox:item.visualBox,
+      auditRecovered:item.auditRecovered,
       alternatives:item.alternatives,
       forceVision
     });
@@ -5026,7 +5037,7 @@ function App() {
     if (pageDetectionsPage === item.pageNumber) {
       const matches = pageDetections.filter(detection => String(detection.number) === String(item.number));
 
-      if (matches.length === 1) {
+      if (matches.length === 1 && !(visionEnabled && item.auditRecovered && item.visualBox)) {
         setPendingExamJump(null);
         applyDetectedQuestion(matches[0], false, forceVision);
       }
@@ -5208,12 +5219,13 @@ function App() {
     if(active && manualCorrectAnswer===null && suggestedAnswer && !numberMismatch) return {state:"ready",letter:suggestedAnswer};
     return mapQuestionKey(item,activeSolutionCandidates,savedQuestions,draftBlockedNumbers,active?{number:String(Number(questionNumber)),alternatives:detectedAlternatives}:null);
   };
-  const mapStatuses = new Map(examAnalysis.map(item=>[item,{key:mapKeyFor(item),state:item.needsReview?"crop":"ready"}]));
-  const examHighConfidenceCount=examAnalysis.filter(item=>!item.needsReview).length;
-  const examReviewCount=examAnalysis.filter(item=>item.needsReview).length;
+  const mapStatuses = new Map(examAnalysis.map(item=>[item,{key:mapKeyFor(item),state:savedQuestionNumberSet.has(String(item.number))?"saved":item.needsReview?"crop":"ready"}]));
+  const sequenceCoverage=sequenceReport(examAnalysis,examConfig.evaluation?.expectedQuestions);
+  const examHighConfidenceCount=examAnalysis.filter(item=>!item.needsReview&&!savedQuestionNumberSet.has(String(item.number))).length;
+  const examReviewCount=examAnalysis.filter(item=>item.needsReview&&!savedQuestionNumberSet.has(String(item.number))).length;
   const unsavedExamReviewCount=examAnalysis.filter(item=>item.needsReview&&!savedQuestionNumberSet.has(String(item.number))).length;
   const unsavedHighConfidenceCount=examAnalysis.filter(item=>!item.needsReview&&!savedQuestionNumberSet.has(String(item.number))).length;
-  const filteredExamAnalysis=examAnalysis.filter(item=>examAnalysisFilter==="review"?item.needsReview:examAnalysisFilter==="high"?!item.needsReview:examAnalysisFilter==="saved"?savedQuestionNumberSet.has(String(item.number)):true);
+  const filteredExamAnalysis=examAnalysis.filter(item=>examAnalysisFilter==="review"?item.needsReview&&!savedQuestionNumberSet.has(String(item.number)):examAnalysisFilter==="high"?!item.needsReview&&!savedQuestionNumberSet.has(String(item.number)):examAnalysisFilter==="saved"?savedQuestionNumberSet.has(String(item.number)):true);
 
   // V36.8: one navigation surface for local and visual detections.
   const currentVisualPage = visualPage?.pdf===pdf && visualPage?.page===pageNumber ? visualPage : null;
@@ -5222,12 +5234,12 @@ function App() {
   if (pageDetectionsPage===pageNumber) {
     for (const d of pageDetections) {
       const key=`${pageNumber}:${d.number}`;
-      if(!navigationMap.has(key)) navigationMap.set(key,{...d,pageNumber});
+      if(!navigationMap.has(key) && !suppressFallback({...d,pageNumber},examAnalysis,discardedDetections)) navigationMap.set(key,{...d,pageNumber});
     }
   }
   if (visionEnabled && currentVisualPage) for(const q of currentVisualPage.questions||[]) {
     const key=`${pageNumber}:${q.number}`;
-    if(!navigationMap.has(key)) navigationMap.set(key,{pageNumber,number:q.number,visualBox:q.box,alternatives:q.options});
+    if(!navigationMap.has(key) && !suppressFallback({pageNumber,number:q.number},examAnalysis,discardedDetections)) navigationMap.set(key,{pageNumber,number:q.number,visualBox:q.box,alternatives:q.options});
   }
   const navigationItems=[...navigationMap.values()].sort((a,b)=>a.pageNumber-b.pageNumber || Number(a.number)-Number(b.number));
   const navigationIndex=navigationItems.findIndex(item=>item.pageNumber===pageNumber && String(item.number)===String(questionNumber));
@@ -5238,6 +5250,47 @@ function App() {
     const target=navigationIndex>=0 ? navigationItems[navigationIndex+direction] : direction>0 ? navigationItems.find(i=>i.pageNumber>=pageNumber) : [...navigationItems].reverse().find(i=>i.pageNumber<=pageNumber);
     if(target) openExamDetection(target,Boolean(target.needsReview || target.visualBox));
   }
+  const teacherToolsBusy=examAnalysisRunning||bulkSaveRunning||backupBusy||studentPublishBusy||navigationBlocked||reviewBusy||Boolean(currentVisualKey?.busy);
+  function canDiscard(item) {
+    return Boolean(item?.needsReview && !savedQuestions.some(q=>Number(q.pageNumber)===Number(item.pageNumber)&&String(Number(q.questionNumber))===String(Number(item.number))));
+  }
+  function discardDetection(item) {
+    if(teacherToolsBusy||!canDiscard(item))return;
+    const active=samePageNumber(item,{pageNumber,number:questionNumber})&&Boolean(cropRef.current);
+    if(active&&(cropAdjusted||manuallyEditedAlternativesRef.current||manualCorrectAnswer!==null||continuationBlocksRef.current.length)&&!window.confirm("¿Descartar esta detección y perder la selección sin guardar?"))return;
+    if(active){++teacherInteractionRef.current;clearCrop();setQuestionNumber("");setPendingExamJump(null);}
+    setDiscardedDetections(old=>old.some(q=>sameDetection(q,item))?old:[...old,item]);
+    setStatus(`Detección ${item.number} de la página ${item.pageNumber} descartada. Puedes deshacerlo.`);
+  }
+  function undoDiscard() {
+    if(teacherToolsBusy||!discardedDetections.length)return;
+    const item=discardedDetections[discardedDetections.length-1];
+    setDiscardedDetections(old=>old.slice(0,-1));
+    setExamAnalysis(old=>old.some(q=>sameDetection(q,item))?old:[...old,item].sort((a,b)=>a.pageNumber-b.pageNumber||Number(a.number)-Number(b.number)));
+    setStatus(`Detección ${item.number} de la página ${item.pageNumber} recuperada.`);
+  }
+  useEffect(()=>{
+    if(professorView!=="cropper"||!pdf)return;
+    const handler=event=>{
+      if(teacherToolsBusy||interactionMode!=="question"||document.querySelector('[aria-modal="true"]'))return;
+      const action=shortcutAction(event);if(!action)return;
+      if(action==="previous"||action==="next"){
+        if(navigationIndex<0||(action==="previous"?navigationIndex===0:navigationIndex>=navigationItems.length-1))return;
+        event.preventDefault();navigateQuestion(action==="previous"?-1:1);
+      }else if(action==="undo"&&discardedDetections.length){event.preventDefault();undoDiscard();}
+      else if(action==="discard"){
+        const matches=cropRef.current?examAnalysis.filter(q=>samePageNumber(q,{pageNumber,number:questionNumber})):[];
+        if(matches.length===1&&canDiscard(matches[0])){event.preventDefault();discardDetection(matches[0]);}
+      }else if(action==="clear"&&cropRef.current){event.preventDefault();clearCrop();}
+      else if(action==="save"&&previewBlob&&!numberMismatch){event.preventDefault();approveAndSave();}
+      else if(/^[A-E]$/.test(action)&&cropRef.current){
+        const allowed=detectedAlternatives.map(q=>String(q.letter).toUpperCase());
+        if(!allowed.includes(action))return;
+        event.preventDefault();++teacherInteractionRef.current;setCorrectAnswer(correctAnswer===action?"":action);
+      }
+    };
+    window.addEventListener('keydown',handler);return()=>window.removeEventListener('keydown',handler);
+  });
   async function reviewSelectedWithGemini() {
     if(!visionEnabled || navigationBlocked || reviewBusy || !cropRef.current || continuationBlocksRef.current.length || examAnalysisRunning || pageDetectionsPage!==pageNumber) return;
     const matches=pageDetections.filter(d=>String(d.number)===String(questionNumber));
@@ -5291,20 +5344,21 @@ function App() {
     }
   );
 
-  const expectedExamQuestionCount =
-    examAnalysis.length > 0
-      ? examAnalysis.length
-      : savedQuestions.length;
+  const detectedUnsavedCount = new Set(examAnalysis.map(q=>questionId(q.number)).filter(n=>n&&!savedQuestions.some(q=>questionId(q.questionNumber)===n))).size;
 
+  const configuredQuestionCount = questionId(examConfig.evaluation?.expectedQuestions);
+  const savedCoverage = sequenceReport(savedQuestions.map(q=>({number:q.questionNumber})),configuredQuestionCount);
+  const configuredMissingCount = configuredQuestionCount ? savedCoverage.missing.length : 0;
+  const savedSequenceConflict = savedCoverage.duplicates.length>0 || (configuredQuestionCount>0 && savedCoverage.outOfRange.length>0);
   const missingSavedQuestionCount = Math.max(
     0,
-    expectedExamQuestionCount - savedQuestions.length
+    detectedUnsavedCount,
+    configuredMissingCount
   );
 
-  const examReadyForStudents =
-    savedQuestions.length > 0 &&
-    pendingKeyCount === 0 &&
-    missingSavedQuestionCount === 0;
+  const publication = partialPublication(savedQuestions, examAnalysis);
+  const examReadyForStudents = publication.ready && !examAnalysisRunning && !bulkSaveRunning;
+
 
   return (
     <div className="app">
@@ -5717,6 +5771,7 @@ function App() {
               </div>
             ) : (
               <>
+                <p className="muted" style={{marginBottom:8}}>Indicadores de las entregas que coinciden con los filtros.</p>
                 <div className="teacherResultsSummary">
                   <article>
                     <span>Entregas</span>
@@ -5735,9 +5790,7 @@ function App() {
                   <article>
                     <span>Promedio</span>
                     <strong>
-                      {Number(
-                        teacherResultsSummary.promedioNota || 0
-                      ).toFixed(2)}
+                      {teacherResultsSummary.promedioNota === null ? "—" : teacherResultsSummary.promedioNota.toFixed(2)}
                     </strong>
                     <small>sobre 20</small>
                   </article>
@@ -5745,9 +5798,7 @@ function App() {
                   <article>
                     <span>Rendimiento</span>
                     <strong>
-                      {Number(
-                        teacherResultsSummary.promedioPorcentaje || 0
-                      ).toFixed(1)}%
+                      {teacherResultsSummary.promedioPorcentaje === null ? "—" : `${teacherResultsSummary.promedioPorcentaje.toFixed(1)}%`}
                     </strong>
                   </article>
                 </div>
@@ -6172,6 +6223,7 @@ function App() {
                       </span>
                     </div>
                     <span>{savedQuestions.length} pregunta(s) · {savedContexts.length} lectura(s)</span>
+                    <button type="button" className="examMapToggle" onClick={()=>{setStudentPublishPanelOpen(true);if(!teacherCourses.length)loadTeacherCourses();requestAnimationFrame(()=>document.querySelector('.simplePublishPanel')?.scrollIntoView({block:'start'}));}}>{examTarget?`${examTarget.cursoNombre} · ${examTarget.grupoEtiqueta}`:"Elegir curso y salón"}</button>
                   </div>
                 </div>
                 <div className="toolbarActions">
@@ -6233,7 +6285,7 @@ function App() {
                 return changed.length;
               }} />
 
-              {(examAnalysisOpen || examAnalysisRunning || examAnalysis.length > 0) && (
+              {(examAnalysisOpen || examAnalysisRunning || examAnalysis.length > 0 || discardedDetections.length > 0) && (
                 <section className="examMapPanel">
                   <div className="examMapHeader">
                     <div>
@@ -6242,37 +6294,34 @@ function App() {
                       <span>
                         {examAnalysis.length} pregunta(s) · {examHighConfidenceCount} confianza alta · {examReviewCount} para revisar
                       </span>
+                      {!examAnalysisRunning && examAnalysis.length>0 && SHOW_DIAGNOSTICS && <p className="muted" role="status">Secuencia: {sequenceCoverage.unique}/{sequenceCoverage.expected} · Faltantes: {sequenceCoverage.missing.join(", ")||"ninguna"} · Duplicadas: {sequenceCoverage.duplicates.join(", ")||"ninguna"}</p>}
+                      {!examAnalysisRunning && sequenceCoverage.configured && (sequenceCoverage.missing.length>0||sequenceCoverage.outOfRange.length>0) && <div className="examModelMismatch"><small>Modelo: {sequenceCoverage.expected} preguntas · detectadas: {sequenceCoverage.unique}.</small><button type="button" className="examMapToggle" onClick={()=>{setExamConfigPanelOpen(true);requestAnimationFrame(()=>document.querySelector('.evaluationTemplates')?.scrollIntoView({block:'center'}));}}>Ajustar modelo</button></div>}
                     </div>
                     <div className="examMapHeaderActions">
+                      {discardedDetections.length>0 && <button type="button" className="examMapToggle" disabled={teacherToolsBusy} onClick={undoDiscard}>↶ Deshacer ({discardedDetections.length})</button>}
                       {SHOW_DIAGNOSTICS && <span className="freeBadge">100% navegador</span>}
 
                       {examAnalysis.length > 0 && (
                         <button
                           className={
-                            unsavedExamReviewCount === 0 &&
                             unsavedHighConfidenceCount > 0
                               ? "bulkSaveButton ready"
                               : "bulkSaveButton"
                           }
                           onClick={saveRemainingHighConfidenceQuestions}
                           disabled={
-                            bulkSaveRunning ||
-                            unsavedExamReviewCount > 0 ||
+                            bulkSaveRunning || examAnalysisRunning ||
                             unsavedHighConfidenceCount === 0
                           }
                           title={
-                            unsavedExamReviewCount > 0
-                              ? `Corrige primero ${unsavedExamReviewCount} pregunta(s) marcadas para revisar`
-                              : "Guardar automáticamente las preguntas restantes de confianza alta"
+                            "Guardar automáticamente las preguntas restantes de confianza alta; las dudosas quedan pendientes"
                           }
                         >
                           {bulkSaveRunning
                             ? `Guardando ${bulkSaveProgress.current}/${bulkSaveProgress.total}`
-                            : unsavedExamReviewCount > 0
-                              ? `Guardado masivo pendiente (${unsavedExamReviewCount})`
-                              : unsavedHighConfidenceCount > 0
-                                ? `✓ Guardar resto en orden (${unsavedHighConfidenceCount})`
-                                : "✓ Todo guardado"}
+                            : unsavedHighConfidenceCount > 0
+                              ? `✓ Guardar alta (${unsavedHighConfidenceCount})`
+                              : unsavedExamReviewCount > 0 ? `Pendientes (${unsavedExamReviewCount})` : "✓ Todo guardado"}
                         </button>
                       )}
 
@@ -6352,6 +6401,7 @@ function App() {
                   {examAnalysisOpen && (
                     <>
                       {activeSolutionCandidates && <p className="examKeyLegend">Claves sugeridas por el solucionario; se confirman al guardar. Las claves dudosas quedan para revisar.</p>}
+                      {SHOW_DIAGNOSTICS && <p className="muted teacherShortcutHint">Atajos: ← / → pregunta · A–E clave · Ctrl + Enter guardar · Supr descartar · Ctrl + Z deshacer descarte · Esc limpiar. Descarte habilitado al terminar el análisis.</p>}
                       <div className="examMapFilters">
                         {[
                           ["all", "Todas"],
@@ -6382,8 +6432,8 @@ function App() {
                             const {key:mapKey,state:mapState}=mapStatuses.get(item);
 
                             return (
-                              <button
-                                key={`${item.pageNumber}-${item.number}-${index}`}
+                              <div className="examMapCardWrap" key={`${item.pageNumber}-${item.number}-${index}`}>
+                              <button type="button"
                                 className={
                                   ["crop","key"].includes(mapState)
                                     ? "examMapItem review"
@@ -6409,7 +6459,7 @@ function App() {
                                     {SHOW_DIAGNOSTICS && (item.source === "ocr" ? " · OCR" : item.source === "gemini" ? " · Gemini" : "")}{SHOW_DIAGNOSTICS && (item.visualComparison === "conflict" ? " · límites en conflicto" : item.visualComparison === "different" ? " · límites distintos" : "")}
                                   </small>
                                 </span>
-                                <span
+                                {!isSaved && <span
                                   className={
                                     ["crop","key"].includes(mapState)
                                       ? "examConfidence review"
@@ -6417,13 +6467,15 @@ function App() {
                                   }
                                 >
                                   {visionEnabled && ((pendingExamJump?.forceVision && pendingExamJump.pageNumber===item.pageNumber && String(pendingExamJump.number)===String(item.number)) || ((reviewBusy || currentVisualKey?.busy) && pageNumber===item.pageNumber && String(questionNumber)===String(item.number))) ? "Revisando con Gemini…" : (mapState==="crop"?"Revisar":"Alta")}
-                                </span>
+                                </span>}
                                 {mapKey?.letter ? <span className={`examKeyBadge ${mapKey.state==="saved"?"stored":"suggested"}`} title={mapKey.state==="saved"?"Clave guardada":"Clave sugerida por el solucionario; se confirma al guardar"}>Clave: {mapKey.letter}</span> : activeSolutionCandidates && <span className="examKeyPending">Clave: {mapKey?.state==="review"?"revisar":"—"}</span>}
                                 {isSaved && (
                                   <span className="examSavedBadge">✓ Guardada</span>
                                 )}
                                 <span className="detectedArrow">→</span>
                               </button>
+                              {canDiscard(item) && <button type="button" className="examDiscardButton" disabled={teacherToolsBusy} aria-label={`Descartar detección ${item.number} de página ${item.pageNumber}`} title="Descartar detección falsa (no elimina preguntas guardadas)" onClick={()=>discardDetection(item)}>×</button>}
+                              </div>
                             );
                           })}
                         </div>
@@ -6431,6 +6483,8 @@ function App() {
                         <div className="examMapEmpty">
                           Buscando preguntas en todas las páginas...
                         </div>
+                      ) : discardedDetections.length ? (
+                        <div className="examMapEmpty">No quedan detecciones visibles. Puedes recuperar las descartadas con Deshacer.</div>
                       ) : (
                         <div className="examMapEmpty">
                           Pulsa “Analizar examen completo” para crear el mapa de preguntas.
@@ -6443,8 +6497,8 @@ function App() {
                             {bulkSaveFailed.length} pregunta(s) no se guardaron automáticamente.
                           </strong>
                           <span>
-                            Revisa las preguntas pendientes antes de guardarlas.
-                          </span>
+                            Consulta el motivo antes de repetir el guardado.
+                          </span><details><summary>Ver motivos</summary>{bulkSaveFailed.map((f,i)=><div key={i}>Pág. {f.pageNumber} · Pregunta {f.number}: {f.reason}</div>)}</details>
                         </div>
                       )}
 
@@ -6533,7 +6587,7 @@ function App() {
                         {visionEnabled && <p role="status" aria-live="polite">{currentVisualKey?.busy ? "Verificando clave con Gemini…" : pendingExamJump?.forceVision ? `Abriendo pregunta ${pendingExamJump.number} para revisar con Gemini…` : reviewBusy ? `Revisando con Gemini · pregunta ${questionNumber}… Puedes trabajar mientras tanto.` : selectedVisionStatus?.state==="applied" ? "Revisión con Gemini aplicada. Comprueba el recorte." : selectedVisionStatus?.state==="checked" ? "Gemini revisó la pregunta; se conserva el recorte local." : selectedVisionStatus?.state==="no-match" ? "Gemini no devolvió una propuesta válida para esta pregunta. Se conserva el recorte local." : selectedVisionStatus?.state==="preserved" ? "Revisión finalizada; se conservaron tus cambios." : selectedVisionStatus?.state==="error" ? `Gemini no disponible: ${selectedVisionStatus.detail}. Continúa localmente.` : currentVisualPage?.busy ? "Revisando página con Gemini…" : currentVisualPage?.error ? `Gemini no disponible: ${currentVisualPage.error}. Continúa localmente.` : currentVisualPage?.cacheHit ? "Análisis visual de página disponible en caché." : ""}</p>}
                         {SHOW_DIAGNOSTICS && visionEnabled && currentVisualPage && !currentVisualPage.busy && !currentVisualPage.error && Number.isFinite(currentVisualPage.usage?.totalTokenCount) && <small>Tokens de la respuesta original: {currentVisualPage.usage.totalTokenCount.toLocaleString("es-PE")}{currentVisualPage.cacheHit ? " · resultado reutilizado, sin nueva solicitud desde esta operación" : ""}.</small>}
                       </div>
-                      {pageDetectionsPage===pageNumber && pageDetections.some(d=>pageDetections.filter(other=>String(other.number)===String(d.number)).length>1) && <div className="noDetectionMessage"><strong>Numeración repetida: elige el recorte local específico</strong><div className="detectedQuestionList">{pageDetections.filter(d=>pageDetections.filter(other=>String(other.number)===String(d.number)).length>1).map((d,index)=><button type="button" key={`${d.number}-${index}`} className="detectedQuestionButton" disabled={navigationBlocked} onClick={()=>{if(!cropRef.current || window.confirm("¿Cambiar la selección actual?"))applyDetectedQuestion(d,true);}}>Pregunta {d.number} · {d.column||"local"} · opción {index+1}</button>)}</div></div>}
+                      {pageDetectionsPage===pageNumber && pageDetections.some(d=>pageDetections.filter(other=>String(other.number)===String(d.number)).length>1) && <div className="noDetectionMessage"><strong>Numeración repetida: elige el recorte local específico</strong><div className="detectedQuestionList">{pageDetections.filter(d=>!suppressFallback({...d,pageNumber},examAnalysis,discardedDetections)&&pageDetections.filter(other=>String(other.number)===String(d.number)).length>1).map((d,index)=><button type="button" key={`${d.number}-${index}`} className="detectedQuestionButton" disabled={navigationBlocked} onClick={()=>{if(!cropRef.current || window.confirm("¿Cambiar la selección actual?"))applyDetectedQuestion(d,true);}}>Pregunta {d.number} · {d.column||"local"} · opción {index+1}</button>)}</div></div>}
                       {pageOcrState === "error" && <div className="noDetectionMessage" role="status">OCR no disponible: {pageOcrError} <button type="button" className="secondaryButton" disabled={Boolean(crop) || addingContinuation || examAnalysisRunning} onClick={() => setOcrRetry(v => v + 1)}>Reintentar OCR</button></div>}
                       {!navigationItems.length && <div className="noDetectionMessage">No se detectaron preguntas. Puedes recortar manualmente o guardar la página como lectura.</div>}
                     </div>
@@ -7034,7 +7088,7 @@ function App() {
               </section>
               )}
 
-              {savedQuestions.length > 0 && (
+              {fileName && (
                 <>
                   <section className="examConfigLauncher">
                     <div className="examConfigLauncherMain">
@@ -7115,16 +7169,16 @@ function App() {
                       <div className="examReadinessGrid">
                         <div
                           className={
-                            missingSavedQuestionCount === 0
+                            publication.pending === 0
                               ? "readinessCard ok"
                               : "readinessCard warning"
                           }
                         >
                           <strong>{savedQuestions.length}</strong>
                           <span>preguntas guardadas</span>
-                          {missingSavedQuestionCount > 0 && (
+                          {publication.pending > 0 && (
                             <small>
-                              Faltan {missingSavedQuestionCount} por guardar
+                              {publication.pending} detecciones por confirmar
                             </small>
                           )}
                         </div>
@@ -7304,17 +7358,17 @@ function App() {
                         </div>
                       </div>
 
-                      {!examReadyForStudents && (
+                      {(publication.pending > 0 || publication.excluded > 0) && (
                         <div className="examConfigWarning">
                           <strong>
-                            Antes de crear la pantalla del alumno:
+                            Estado de preparación:
                           </strong>
                           <span>
-                            {missingSavedQuestionCount > 0
-                              ? ` guarda las ${missingSavedQuestionCount} pregunta(s) que faltan.`
+                            {publication.pending > 0
+                              ? ` ${publication.pending} detección(es) por confirmar.`
                               : ""}
-                            {pendingKeyCount > 0
-                              ? ` completa ${pendingKeyCount} respuesta(s) correcta(s).`
+                            {publication.excluded > 0
+                              ? ` ${publication.excluded} pregunta(s) guardadas sin clave válida.`
                               : ""}
                           </span>
                         </div>
@@ -7324,7 +7378,7 @@ function App() {
                         <div className="examConfigReady">
                           <strong>✓ Examen preparado</strong>
                           <span>
-                            Ya tenemos preguntas, clave y configuración.
+                            Puedes publicar las preguntas guardadas con clave válida.
                           </span>
                         </div>
                       )}
@@ -7334,7 +7388,7 @@ function App() {
               )}
 
 
-              {savedQuestions.length > 0 && (
+              {fileName && (
                 <section className="studentPublishLauncher">
                   <div className="studentPublishLauncherMain">
                     <div className="studentPublishLauncherIcon">
@@ -7381,7 +7435,7 @@ function App() {
                 </section>
               )}
 
-              {studentPublishPanelOpen && savedQuestions.length > 0 && (
+              {studentPublishPanelOpen && (
                 <section className="studentPublishPanel simplePublishPanel">
                   <div className="studentPublishPanelHeader">
                     <div>
@@ -7400,15 +7454,6 @@ function App() {
                     </button>
                   </div>
 
-                  {!examReadyForStudents ? (
-                    <div className="studentPublishBlocked">
-                      <strong>El examen todavía no está listo.</strong>
-                      <span>
-                        Guarda todas las preguntas y completa la clave antes de publicarlo.
-                      </span>
-                    </div>
-                  ) : (
-                    <>
                       <div className="simplePublishDestination">
                         <div className="simplePublishDestinationText">
                           <span>Curso y salón</span>
@@ -7442,7 +7487,7 @@ function App() {
                             const selected =
                               teacherCourses.find(
                                 course =>
-                                  course.idAsignacion ===
+                                  String(course.idAsignacion) ===
                                   event.target.value
                               ) || null;
 
@@ -7466,6 +7511,13 @@ function App() {
                         </select>
                       </div>
 
+                  {!examReadyForStudents ? (
+                    <div className="studentPublishBlocked">
+                      <strong>El examen todavía no está listo.</strong>
+                      <span>{publication.conflict?"Hay identificadores o números duplicados entre las preguntas que se publicarían.":!publication.eligible.length?"Guarda al menos una pregunta con una clave válida para publicarla.":"Espera a que termine el análisis o guardado en curso."}</span>
+                    </div>
+                  ) : (
+                    <>
                       <div className="studentPublishSecurity">
                         <strong>✓ Publicación protegida</strong>
                         <span>
@@ -7475,6 +7527,10 @@ function App() {
                         </span>
                       </div>
 
+                      <div className="examConfigWarning" role="status">
+                        <strong>{publication.eligible.length} pregunta(s) listas para publicar.</strong>
+                        <span>{publication.pending ? ` ${publication.pending} por confirmar. ` : ""}{publication.excluded ? ` ${publication.excluded} guardada(s) sin clave válida no se incluirán. ` : ""}{configuredMissingCount ? ` El modelo espera ${configuredQuestionCount}; no es obligatorio completarlo.` : ""} Solo se enviarán las preguntas listas.</span>
+                      </div>
                       <div className="studentPublishActions simple">
                         <button
                           className="studentPreviewButton"

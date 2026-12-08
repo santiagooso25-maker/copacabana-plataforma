@@ -57,13 +57,14 @@ export function mergeVisualCandidates(local, visual) {
     return [{...l,reviewOnly:true,sourceConflict:true,evidenceVariants, ...(l.numberedList && l.reviewOnly && !l.ocr && !l.letter && !v.letter && !v.reviewOnly && canCompareReorderedFraction(l.text,v.text) ? {dualComparison:true} : {})}];
   });
 }
-export function getVisionPage(pdf,pageNumber,session) {
+export function getVisionPage(pdf,pageNumber,session,{audit=false}={}) {
   if(session?.role!=='teacher'||!session.token)return Promise.reject(new Error('Inicia sesión como profesor.'));
   let pages=cache.get(pdf);if(!pages){pages=new Map();cache.set(pdf,pages);}
-  const memoryKey=JSON.stringify([session.user?.id||session.token,pageNumber]);
+  const memoryKey=JSON.stringify([session.user?.id||session.token,pageNumber,audit?"sequence-audit":"normal"]);
   if(pages.has(memoryKey))return pages.get(memoryKey).then(result=>({...result,cacheHit:true}));
   const task=(async()=>{
-    const key=await visionCacheKey(pdf,pageNumber,session).catch(()=>null);
+    const baseKey=await visionCacheKey(pdf,pageNumber,session).catch(()=>null);
+    const key=baseKey&&audit?JSON.stringify([baseKey,"sequence-audit-v37.3"]):baseKey;
     const cached=await readVisionCache(key);
     if(cached)return {...cached,cacheHit:true};
     const request=queue.then(async()=>{
